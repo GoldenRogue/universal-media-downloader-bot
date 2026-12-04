@@ -950,7 +950,12 @@ class MediaDownloader:
             opts["extractor_args"]["youtube"] = {
                 "player_client": youtube_clients,
             }
-        elif not has_cookies:
+        elif has_cookies:
+            # Use cookie-compatible clients to avoid 'Requested format is not available'
+            opts["extractor_args"]["youtube"] = {
+                "player_client": ["mweb", "web"],
+            }
+        else:
             # Mobile and web client fallback when running without authentication cookies
             opts["extractor_args"]["youtube"] = {
                 "player_client": ["android", "ios", "mweb", "web"],
@@ -4666,13 +4671,20 @@ class MediaDownloader:
         is_youtube = ("youtube.com" in url.lower() or "youtu.be" in url.lower())
         has_cookies = self._is_valid_cookie_file(getattr(config, "COOKIES_FILE", None))
 
-        attempts = [{"use_cookies": True, "clients": None}]
-        if has_cookies:
-            # Fallback to cookie-less attempt if cookies fail or are rejected
-            attempts.append({"use_cookies": False, "clients": None})
-        if is_youtube:
-            attempts.append({"use_cookies": False, "clients": ["web", "mweb"]})
-            attempts.append({"use_cookies": False, "clients": ["tv_embedded", "android", "ios"]})
+        if is_youtube and has_cookies:
+            attempts = [
+                {"use_cookies": True, "clients": ["mweb", "web"]},
+                {"use_cookies": True, "clients": ["tv", "web_embedded"]},
+                {"use_cookies": True, "clients": None},
+                {"use_cookies": False, "clients": ["android", "ios"]},
+            ]
+        else:
+            attempts = [{"use_cookies": True, "clients": None}]
+            if has_cookies:
+                attempts.append({"use_cookies": False, "clients": None})
+            if is_youtube:
+                attempts.append({"use_cookies": False, "clients": ["web", "mweb"]})
+                attempts.append({"use_cookies": False, "clients": ["tv_embedded", "android", "ios"]})
 
         info = None
         ytdl_dl_err = None
@@ -5100,12 +5112,20 @@ class MediaDownloader:
             is_youtube = ("youtube.com" in url.lower() or "youtu.be" in url.lower())
             has_cookies = self._is_valid_cookie_file(getattr(config, "COOKIES_FILE", None))
 
-            attempts = [{"use_cookies": True, "clients": None}]
-            if has_cookies:
-                attempts.append({"use_cookies": False, "clients": None})
-            if is_youtube:
-                attempts.append({"use_cookies": False, "clients": ["web", "mweb"]})
-                attempts.append({"use_cookies": False, "clients": ["tv_embedded", "android", "ios"]})
+            if is_youtube and has_cookies:
+                attempts = [
+                    {"use_cookies": True, "clients": ["mweb", "web"]},
+                    {"use_cookies": True, "clients": ["tv", "web_embedded"]},
+                    {"use_cookies": True, "clients": None},
+                    {"use_cookies": False, "clients": ["android", "ios"]},
+                ]
+            else:
+                attempts = [{"use_cookies": True, "clients": None}]
+                if has_cookies:
+                    attempts.append({"use_cookies": False, "clients": None})
+                if is_youtube:
+                    attempts.append({"use_cookies": False, "clients": ["web", "mweb"]})
+                    attempts.append({"use_cookies": False, "clients": ["tv_embedded", "android", "ios"]})
 
             for att_idx, att in enumerate(attempts):
                 cur_opts = self._get_ydl_base_opts(
