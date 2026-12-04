@@ -928,6 +928,13 @@ class MediaDownloader:
             },
         }
 
+        # Use local WARP SOCKS5 proxy if configured
+        proxy_url = os.getenv("YTDLP_PROXY", "").strip()
+        if not proxy_url and os.getenv("WARP_PRIVATE_KEY", "").strip():
+            proxy_url = "socks5://127.0.0.1:40000"
+        if proxy_url:
+            opts["proxy"] = proxy_url
+
         # Check for valid cookies file
         cookie_file = getattr(config, "COOKIES_FILE", None)
         has_cookies = False
