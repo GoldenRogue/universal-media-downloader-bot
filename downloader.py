@@ -951,9 +951,9 @@ class MediaDownloader:
                 "player_client": youtube_clients,
             }
         elif has_cookies:
-            # Use cookie-compatible clients to avoid 'Requested format is not available'
+            # Use cookie-compatible clients that avoid PO Token / reload errors
             opts["extractor_args"]["youtube"] = {
-                "player_client": ["mweb", "web"],
+                "player_client": ["tv", "web_embedded"],
             }
         else:
             # Mobile and web client fallback when running without authentication cookies
@@ -4673,9 +4673,9 @@ class MediaDownloader:
 
         if is_youtube and has_cookies:
             attempts = [
-                {"use_cookies": True, "clients": ["mweb", "web"]},
                 {"use_cookies": True, "clients": ["tv", "web_embedded"]},
-                {"use_cookies": True, "clients": None},
+                {"use_cookies": False, "clients": ["android_vr", "tv"]},
+                {"use_cookies": True, "clients": ["mweb", "web"]},
                 {"use_cookies": False, "clients": ["android", "ios"]},
             ]
         else:
@@ -4683,8 +4683,8 @@ class MediaDownloader:
             if has_cookies:
                 attempts.append({"use_cookies": False, "clients": None})
             if is_youtube:
+                attempts.append({"use_cookies": False, "clients": ["android_vr", "tv"]})
                 attempts.append({"use_cookies": False, "clients": ["web", "mweb"]})
-                attempts.append({"use_cookies": False, "clients": ["tv_embedded", "android", "ios"]})
 
         info = None
         ytdl_dl_err = None
@@ -4716,6 +4716,7 @@ class MediaDownloader:
                         "sign in",
                         "bot",
                         "confirm you",
+                        "reload",
                         "cookie",
                         "login",
                         "authentication",
@@ -5114,9 +5115,9 @@ class MediaDownloader:
 
             if is_youtube and has_cookies:
                 attempts = [
-                    {"use_cookies": True, "clients": ["mweb", "web"]},
                     {"use_cookies": True, "clients": ["tv", "web_embedded"]},
-                    {"use_cookies": True, "clients": None},
+                    {"use_cookies": False, "clients": ["android_vr", "tv"]},
+                    {"use_cookies": True, "clients": ["mweb", "web"]},
                     {"use_cookies": False, "clients": ["android", "ios"]},
                 ]
             else:
@@ -5124,8 +5125,8 @@ class MediaDownloader:
                 if has_cookies:
                     attempts.append({"use_cookies": False, "clients": None})
                 if is_youtube:
+                    attempts.append({"use_cookies": False, "clients": ["android_vr", "tv"]})
                     attempts.append({"use_cookies": False, "clients": ["web", "mweb"]})
-                    attempts.append({"use_cookies": False, "clients": ["tv_embedded", "android", "ios"]})
 
             for att_idx, att in enumerate(attempts):
                 cur_opts = self._get_ydl_base_opts(
@@ -5163,6 +5164,7 @@ class MediaDownloader:
                             "sign in",
                             "bot",
                             "confirm you",
+                            "reload",
                             "cookie",
                             "login",
                             "authentication",
