@@ -4649,7 +4649,7 @@ class MediaDownloader:
             )
         else:
             # Download the source's highest available stream
-            format_spec = "bestvideo+bestaudio/best"
+            format_spec = "best[ext=mp4]/best"
 
         ydl_opts.update({
             "paths": {"home": temp_dir.as_posix()},
@@ -4684,6 +4684,7 @@ class MediaDownloader:
                 {"use_cookies": False, "clients": ["android_vr", "tv"]},
                 {"use_cookies": True, "clients": ["mweb", "web"]},
                 {"use_cookies": False, "clients": ["android", "ios"]},
+                {"use_cookies": False, "clients": ["android_vr", "tv"], "format": "best[ext=mp4]/best"}
             ]
         else:
             attempts = [{"use_cookies": True, "clients": None}]
