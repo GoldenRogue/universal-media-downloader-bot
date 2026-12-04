@@ -46,6 +46,7 @@ from downloader import (
     detect_link_type,
     parse_profile_input,
     is_profile_url,
+    is_twitter_url,
     render_progress_bar,
     DownloaderError,
     VIDEO_EXTS,
@@ -245,7 +246,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"👋 <b>Hello, {html.escape(user.first_name)}!</b>\n\n"
         f"Welcome to <b>Universal Media Downloader</b> 📥\n"
         f"Download videos, photos, carousels & audio in <b>full original quality</b> from "
-        f"<b>Instagram, YouTube, TikTok, X (Twitter), TeraBox, DiskWala, Pinterest, Reddit</b> & 1,000+ sites.\n\n"
+        f"<b>Instagram, YouTube, TikTok, TeraBox, DiskWala, Pinterest, Reddit</b> & 1,000+ sites.\n\n"
         f"👥 <b>Works in Group Chats!</b>\n"
         f"Add me to any group chat and I'll automatically download and send every media link shared by members!\n\n"
         f"📌 <b>Quick Commands:</b>\n"
@@ -1467,9 +1468,6 @@ async def execute_download(
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Extract links from user messages and trigger media download."""
-    if not await check_user_auth(update, context):
-        return
-
     message = update.message
     if not message or not message.text:
         return
@@ -1477,26 +1475,17 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     text = message.text.strip()
     urls = find_urls(text)
     if not urls:
-        # Check if the user sent a profile username/handle, e.g. "@cristiano" or "ig:cristiano" or "github torvalds"
-        parsed_pfp = parse_profile_input(text)
-        if parsed_pfp:
-            plat, uname, can_url = parsed_pfp
-            status_msg = await message.reply_text(
-                f"👤 <b>Fetching {html.escape(plat)} profile picture for @{html.escape(uname)}...</b>",
-                parse_mode=ParseMode.HTML,
-            )
-            await execute_download(
-                chat_id=message.chat.id,
-                status_msg=status_msg,
-                target_url=can_url,
-                platform=plat,
-                action="media",
-                context=context,
-            )
         return
 
     target_url = urls[0]
     platform = detect_platform(target_url)
+
+    # Completely ignore X / Twitter links
+    if is_twitter_url(target_url) or platform == "X (Twitter)":
+        return
+
+    if not await check_user_auth(update, context):
+        return
     link_type = detect_link_type(target_url)
     clean_url_lower = target_url.lower()
     is_profile_link = (link_type == "profile" or is_profile_url(target_url))
@@ -1720,6 +1709,9 @@ async def audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     target_url = urls[0]
     platform = detect_platform(target_url)
 
+    if is_twitter_url(target_url) or platform == "X (Twitter)":
+        return
+
     status_msg = await message.reply_text(
         f"⏳ Extracting MP3 audio from <b>{html.escape(platform)}</b>...",
         parse_mode=ParseMode.HTML,
@@ -1753,7 +1745,6 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             "• <code>/pfp https://instagram.com/cristiano</code>\n"
             "• <code>/pfp instagram cristiano</code>\n"
             "• <code>/pfp github torvalds</code>\n"
-            "• <code>/pfp x elonmusk</code>\n"
             "• <code>/pfp @cristiano</code>\n"
             "• <code>/pfp t.me/durov</code>\n\n"
             "<i>You can also paste any profile link directly in chat!</i>",
@@ -1776,6 +1767,9 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     platform, username, canonical_url = parsed
     target_url = canonical_url or query_str
+
+    if is_twitter_url(target_url) or platform == "X (Twitter)":
+        return
 
     status_msg = await message.reply_text(
         f"👤 <b>Fetching {html.escape(platform)} profile picture for @{html.escape(username)}...</b>",
