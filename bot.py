@@ -57,6 +57,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # Initialize Downloader
@@ -608,6 +609,7 @@ async def execute_download(
     platform: str,
     action: str,
     context: ContextTypes.DEFAULT_TYPE,
+    resolution: Optional[int] = None,
 ) -> None:
     """Perform download with live progress bar and deliver media to Telegram with concurrency protection."""
     cur_task = asyncio.current_task()
@@ -656,6 +658,7 @@ async def execute_download(
             try:
                 result = await downloader.download_media(
                     url=target_url,
+                    resolution=resolution,
                     progress_callback=tracker.on_progress,
                 )
                 media_type = result.get("type", "video")
@@ -1496,6 +1499,35 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
     )
 
+    # Show quality selection keyboard for YouTube videos
+    if platform == "YouTube" and not is_profile_link:
+        session_id = uuid.uuid4().hex[:8]
+        url_sessions[session_id] = {
+            "url": target_url,
+            "platform": platform,
+            "time": time.time(),
+            "user_id": message.chat.id,
+        }
+        cleanup_expired_sessions()
+
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🎬 480p", callback_data=f"dl:res480:{session_id}"),
+                InlineKeyboardButton("🎬 720p", callback_data=f"dl:res720:{session_id}"),
+                InlineKeyboardButton("🎬 1080p", callback_data=f"dl:res1080:{session_id}"),
+            ],
+            [
+                InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl:aud:{session_id}"),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"dl:can:{session_id}"),
+            ],
+        ])
+        await message.reply_text(
+            "🎬 <b>YouTube Quality Selection</b>\n\nSelect your preferred video quality or audio format:",
+            reply_markup=keyboard,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     if is_profile_link:
         status_text = f"👤 <b>Fetching {html.escape(platform)} profile picture...</b>"
     elif is_video_link:
@@ -1640,6 +1672,31 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     target_url = session["url"]
     platform = session["platform"]
     chat_id = update.effective_chat.id
+
+    # YouTube quality selection (480p, 720p, 1080p)
+    if action_tag.startswith("res") and action_tag[3:].isdigit():
+        res_val = int(action_tag[3:])
+        try:
+            await query.edit_message_text(
+                f"🎬 <b>Downloading {html.escape(platform)} video ({res_val}p)...</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            status_msg = query.message
+        except Exception:
+            status_msg = await query.message.reply_text(
+                f"🎬 <b>Downloading {html.escape(platform)} video ({res_val}p)...</b>",
+                parse_mode=ParseMode.HTML,
+            )
+        await execute_download(
+            chat_id=chat_id,
+            status_msg=status_msg,
+            target_url=target_url,
+            platform=platform,
+            action="media",
+            context=context,
+            resolution=res_val,
+        )
+        return
 
     # Audio extraction (MP3)
     if action_tag == "aud":
