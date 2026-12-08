@@ -4687,6 +4687,109 @@ class MediaDownloader:
 
         return None
 
+    def _smart_compress_video(
+        self,
+        input_path: Path,
+        temp_dir: Path,
+        duration: float = 0,
+    ) -> Optional[Path]:
+        """
+        Smart visually-lossless compression for videos above COMPRESS_ABOVE_MB (default 20 MB).
+        Uses H.264 CRF (default 25) with veryfast preset and 2 threads to stay safe on 512MB RAM hosts.
+        Only replaces the original file if the compressed output is at least 10% smaller.
+        """
+        if not input_path or not input_path.exists():
+            return None
+
+        try:
+            threshold_mb = float(os.getenv("COMPRESS_ABOVE_MB", "20"))
+        except ValueError:
+            threshold_mb = 20.0
+
+        if threshold_mb <= 0:
+            return None
+
+        orig_size = input_path.stat().st_size
+        orig_mb = orig_size / (1024 * 1024)
+        # Skip small videos or huge videos (>120 MB) to protect Render free-tier RAM/CPU
+        if orig_mb < threshold_mb or orig_mb > 120.0:
+            return None
+
+        if duration and duration > 900:
+            return None
+
+        try:
+            crf = int(os.getenv("COMPRESS_CRF", "25"))
+        except ValueError:
+            crf = 25
+        crf = max(18, min(30, crf))
+
+        output_path = temp_dir / f"opt_{input_path.stem}.mp4"
+        cmd = [
+            FFMPEG_EXE,
+            "-y",
+            "-i", str(input_path),
+            "-c:v", "libx264",
+            "-crf", str(crf),
+            "-preset", "veryfast",
+            "-threads", "2",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+
+        try:
+            logger.info(
+                "Smart-compressing video %s (%.1f MB, CRF=%d)...",
+                input_path.name,
+                orig_mb,
+                crf,
+            )
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=120,
+            )
+            if output_path.exists() and output_path.stat().st_size > 1024:
+                new_size = output_path.stat().st_size
+                if new_size < orig_size * 0.90:
+                    logger.info(
+                        "Smart compression reduced size: %.1f MB -> %.1f MB",
+                        orig_mb,
+                        new_size / (1024 * 1024),
+                    )
+                    return output_path
+                output_path.unlink(missing_ok=True)
+        except Exception as e:
+            logger.warning("Smart compression skipped/failed: %s", e)
+            try:
+                output_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        return None
+
+    def _apply_smart_compression(self, result: Optional[Dict[str, Any]], temp_dir: Path) -> Optional[Dict[str, Any]]:
+        """Apply smart compression to a single video result if eligible."""
+        if not result or result.get("type") != "video":
+            return result
+        if result.get("is_compressed") or result.get("is_split"):
+            return result
+        file_path = result.get("file_path")
+        if not file_path:
+            return result
+        p = Path(file_path)
+        opt = self._smart_compress_video(p, temp_dir, duration=float(result.get("duration") or 0))
+        if opt and opt.exists():
+            result["file_path"] = opt
+            result["file_paths"] = [opt]
+            result["filesize_mb"] = opt.stat().st_size / (1024 * 1024)
+            result["is_compressed"] = True
+        return result
+
     def _split_video_into_parts(
         self,
         input_path: Path,
@@ -5391,6 +5494,20 @@ class MediaDownloader:
         }
 
     async def download_media(
+        self,
+        url: str,
+        resolution: Optional[int] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Download media and apply smart visually-lossless compression for videos above COMPRESS_ABOVE_MB."""
+        result = await self._download_media_core(url, resolution=resolution, progress_callback=progress_callback)
+        if result and result.get("type") == "video" and not result.get("is_compressed") and not result.get("is_split"):
+            dir_path = result.get("dir_path") or (Path(result["file_path"]).parent if result.get("file_path") else None)
+            if dir_path:
+                result = await asyncio.to_thread(self._apply_smart_compression, result, Path(dir_path))
+        return result
+
+    async def _download_media_core(
         self,
         url: str,
         resolution: Optional[int] = None,
