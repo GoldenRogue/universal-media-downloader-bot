@@ -673,6 +673,7 @@ async def execute_download(
     context: ContextTypes.DEFAULT_TYPE,
     resolution: Optional[int] = None,
     owner_id: Optional[int] = None,
+    force_document: bool = False,
 ) -> None:
     """Perform download with live progress bar, inline cancel button, and 100s YouTube timeout."""
     cur_task = asyncio.current_task()
@@ -758,7 +759,7 @@ async def execute_download(
                 )
                 if watchdog_task and not watchdog_task.done():
                     watchdog_task.cancel()
-                media_type = result.get("type", "video")
+                media_type = "document" if force_document else result.get("type", "video")
                 dir_path = result.get("dir_path")
                 title = result.get("title", "Media")
                 duration = result.get("duration", 0)
@@ -1952,6 +1953,8 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 platform=platform,
                 action="media",
                 context=context,
+                owner_id=user_id,
+                force_document=True,
             )
 
 
@@ -2375,6 +2378,9 @@ def main():
         return
 
     start_health_server()
+    cleaned = downloader.cleanup_stale_dirs()
+    if cleaned:
+        logger.info("Cleaned up %d stale temporary download directories on startup.", cleaned)
 
     import local_api_manager
     if getattr(config, "AUTO_START_LOCAL_BOT_API", True) and config.TELEGRAM_API_ID and config.TELEGRAM_API_HASH:

@@ -15,7 +15,7 @@ import math
 import uuid
 import base64
 import urllib.parse
-from urllib.parse import quote, unquote, urlparse, parse_qs
+from urllib.parse import quote, unquote, urlparse, parse_qs, urlencode, urlunparse
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Callable, Tuple
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +43,11 @@ try:
     import yt_dlp
 except ImportError:
     yt_dlp = None
+
+try:
+    from pytubefix import YouTube as PytubeYouTube
+except ImportError:
+    PytubeYouTube = None
 
 try:
     import requests
@@ -634,6 +639,61 @@ def extract_instagram_shortcode(url: str) -> Optional[str]:
     return None
 
 
+YOUTUBE_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "music.youtube.com",
+    "m.youtube.com",
+)
+
+
+def is_youtube_url(url: str) -> bool:
+    """Check if URL belongs to YouTube or YouTube Music."""
+    host = _get_url_host(url)
+    return any(host == d or host.endswith("." + d) for d in YOUTUBE_DOMAINS)
+
+
+def normalize_youtube_url(url: str) -> str:
+    """Strip noisy tracking parameters from YouTube URLs while preserving video/time identifiers."""
+    if not url or not is_youtube_url(url):
+        return url
+    try:
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        parsed = urlparse(url)
+        host = parsed.netloc.lower()
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        keep_keys = ("v", "t", "start", "end", "list", "index")
+        cleaned_qs = {k: qs[k] for k in keep_keys if k in qs}
+        new_query = urlencode(cleaned_qs, doseq=True)
+        return urlunparse((parsed.scheme, host, parsed.path, "", new_query, ""))
+    except Exception:
+        return url
+
+
+def extract_youtube_video_id(url: str) -> Optional[str]:
+    """Extract the 11-character YouTube video ID from watch, shorts, live, embed, or youtu.be URLs."""
+    if not url:
+        return None
+    try:
+        candidate = url if url.startswith(("http://", "https://")) else "https://" + url
+        parsed = urlparse(candidate)
+        host = parsed.netloc.lower()
+        if host.endswith("youtu.be"):
+            vid = parsed.path.strip("/").split("/")[0]
+            if vid and len(vid) >= 11:
+                return vid[:11]
+        qs = parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            return qs["v"][0][:11]
+        m = re.search(r"/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})", parsed.path)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def is_tiktok_url(url: str) -> bool:
     """Check if URL belongs to TikTok."""
     host = _get_url_host(url)
@@ -893,6 +953,62 @@ class MediaDownloader:
             self.download_dir = download_dir
         self.download_dir.mkdir(parents=True, exist_ok=True)
 
+    def cleanup_stale_dirs(self, max_age_seconds: int = 7200) -> int:
+        """Remove abandoned temporary download directories older than max_age_seconds."""
+        removed = 0
+        if not self.download_dir.exists():
+            return 0
+        now = time.time()
+        for item in self.download_dir.iterdir():
+            if not item.is_dir():
+                continue
+            try:
+                age = now - item.stat().st_mtime
+                if age > max_age_seconds:
+                    shutil.rmtree(item, ignore_errors=True)
+                    removed += 1
+            except Exception:
+                pass
+        return removed
+
+    @staticmethod
+    def _get_js_runtimes() -> Dict[str, Dict[str, Any]]:
+        """Detect available JS runtimes (Deno, Bun, QuickJS, Node) for yt-dlp EJS YouTube challenge solving."""
+        runtimes: Dict[str, Dict[str, Any]] = {}
+        deno_path = shutil.which("deno")
+        if not deno_path:
+            for cand in (
+                Path(sys.executable).parent / "deno",
+                Path.home() / ".local" / "bin" / "deno",
+                Path.home() / ".deno" / "bin" / "deno",
+            ):
+                if cand.exists() and os.access(cand, os.X_OK):
+                    deno_path = str(cand)
+                    break
+        if not deno_path:
+            try:
+                import deno as deno_pkg
+                found = deno_pkg.find_deno_bin()
+                if found and Path(found).exists():
+                    deno_path = str(found)
+            except Exception:
+                pass
+        if deno_path:
+            runtimes["deno"] = {"path": deno_path}
+
+        bun_path = shutil.which("bun")
+        if bun_path:
+            runtimes["bun"] = {"path": bun_path}
+
+        qjs_path = shutil.which("qjs") or shutil.which("quickjs")
+        if qjs_path:
+            runtimes["quickjs"] = {"path": qjs_path}
+
+        node_path = shutil.which("node")
+        if node_path:
+            runtimes["node"] = {"path": node_path}
+        return runtimes
+
     def _is_valid_cookie_file(self, path: Optional[Path]) -> bool:
         """Verify that the cookie file exists, is non-empty, and has valid Netscape formatted lines."""
         if not path:
@@ -921,10 +1037,13 @@ class MediaDownloader:
         opts = {
             "quiet": True,
             "no_warnings": True,
+            "noplaylist": True,
             "restrictfilenames": True,
             "windowsfilenames": True,
             "trim_file_name": 50,
             "ffmpeg_location": FFMPEG_EXE,
+            "js_runtimes": self._get_js_runtimes(),
+            "remote_components": ["ejs:github"],
             "postprocessor_args": {
                 "ffmpeg": ["-movflags", "+faststart"],
             },
@@ -4655,6 +4774,145 @@ class MediaDownloader:
 
         return [input_path]
 
+    def _download_youtube_pytubefix(
+        self,
+        url: str,
+        temp_dir: Path,
+        resolution: Optional[int] = None,
+        audio_only: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Independent YouTube fallback engine powered by pytubefix (with WARP proxy support)."""
+        if not PytubeYouTube:
+            return None
+
+        clean_url = normalize_youtube_url(url)
+        proxy_url = os.getenv("YTDLP_PROXY", "").strip()
+        if not proxy_url and os.getenv("WARP_PRIVATE_KEY", "").strip():
+            proxy_url = "socks5://127.0.0.1:40000"
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+
+        clients_to_try = ["ANDROID_VR", "IOS", "TV_SIMPLY", "WEB"]
+        for client in clients_to_try:
+            try:
+                def _on_prog(stream, chunk, bytes_remaining):
+                    if progress_callback and stream and stream.filesize:
+                        total = stream.filesize
+                        downloaded = max(0, total - bytes_remaining)
+                        progress_callback({
+                            "percent": (downloaded / total * 100) if total else 0,
+                            "downloaded": downloaded,
+                            "total": total,
+                            "speed": 0,
+                            "eta": 0,
+                        })
+
+                yt = PytubeYouTube(
+                    clean_url,
+                    client=client,
+                    proxies=proxies,
+                    on_progress_callback=_on_prog,
+                )
+                title = yt.title or ("YouTube Audio" if audio_only else "YouTube Video")
+                uploader = yt.author or "YouTube"
+                duration = int(yt.length or 0)
+
+                if audio_only:
+                    stream = yt.streams.get_audio_only()
+                    if not stream:
+                        continue
+                    raw_path = Path(stream.download(output_path=str(temp_dir), filename="pt_audio_raw.m4a"))
+                    mp3_path = temp_dir / f"pt_{uuid.uuid4().hex[:8]}.mp3"
+                    subprocess.run(
+                        [FFMPEG_EXE, "-y", "-i", str(raw_path), "-vn", "-acodec", "libmp3lame", "-b:a", "192k", str(mp3_path)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=True,
+                        timeout=90,
+                    )
+                    raw_path.unlink(missing_ok=True)
+                    if not mp3_path.exists() or mp3_path.stat().st_size < 1024:
+                        continue
+                    filesize_mb = mp3_path.stat().st_size / (1024 * 1024)
+                    if filesize_mb > config.MAX_FILE_SIZE_MB:
+                        raise DownloaderError(f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {config.MAX_FILE_SIZE_MB:.0f} MB limit).")
+                    return {
+                        "type": "audio",
+                        "file_path": mp3_path,
+                        "thumb_file": None,
+                        "dir_path": temp_dir,
+                        "title": title,
+                        "uploader": uploader,
+                        "duration": duration,
+                        "filesize_mb": filesize_mb,
+                    }
+
+                # Video: try progressive mp4 at or below requested resolution first
+                prog_streams = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc()
+                chosen = None
+                if resolution and resolution > 0:
+                    for s in prog_streams:
+                        try:
+                            h = int((s.resolution or "0p").rstrip("p"))
+                            if h <= resolution:
+                                chosen = s
+                                break
+                        except Exception:
+                            pass
+                if not chosen:
+                    chosen = prog_streams.first()
+                if not chosen:
+                    continue
+
+                out_file = Path(chosen.download(output_path=str(temp_dir), filename=f"pt_{uuid.uuid4().hex[:8]}.mp4"))
+                if not out_file.exists() or out_file.stat().st_size < 1024:
+                    continue
+
+                filesize_mb = out_file.stat().st_size / (1024 * 1024)
+                active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else (2000.0 if config.LOCAL_BOT_API_URL else 50.0)
+                out_files = [out_file]
+                is_compressed = False
+                is_split = False
+
+                if filesize_mb > active_limit:
+                    if config.ENABLE_VIDEO_COMPRESSION:
+                        comp = self._compress_video_to_fit(out_file, temp_dir, duration)
+                        if comp and comp.exists():
+                            out_file = comp
+                            out_files = [out_file]
+                            filesize_mb = out_file.stat().st_size / (1024 * 1024)
+                            is_compressed = True
+                    if not is_compressed and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
+                        parts = self._split_video_into_parts(out_file, temp_dir, target_part_size_mb=(44.0 if active_limit <= 50.0 else None), duration=duration)
+                        if len(parts) > 1:
+                            out_files = parts
+                            out_file = parts[0]
+                            is_split = True
+                    if not is_compressed and not is_split:
+                        raise DownloaderError(f"Original video is {filesize_mb:.1f} MB, which exceeds the {active_limit:.0f} MB limit.")
+
+                thumb_file = self._extract_video_thumbnail(out_file, temp_dir)
+                return {
+                    "type": "video",
+                    "file_path": out_file,
+                    "file_paths": out_files,
+                    "dir_path": temp_dir,
+                    "title": title,
+                    "uploader": uploader,
+                    "duration": duration,
+                    "thumbnail": yt.thumbnail_url,
+                    "thumb_file": thumb_file,
+                    "is_compressed": is_compressed,
+                    "is_split": is_split,
+                    "filesize_mb": filesize_mb,
+                }
+            except DownloaderError:
+                raise
+            except Exception as e:
+                logger.debug("pytubefix client %s failed: %s", client, e)
+                continue
+        return None
+
     def _download_youtube_cobalt(
         self,
         url: str,
@@ -5206,11 +5464,12 @@ class MediaDownloader:
             except Exception as ytdl_err:
                 logger.info(f"yt-dlp attempt failed for {url}: {ytdl_err}")
 
-                # 3.5. Fallback to Cobalt API for YouTube when yt-dlp hits 403/bot blocks
-                if "youtube.com" in url.lower() or "youtu.be" in url.lower():
+                # 3.5. Fallback to Cobalt API and pytubefix for YouTube when yt-dlp hits 403/bot blocks
+                if is_youtube_url(url):
+                    clean_yt = normalize_youtube_url(url)
                     try:
                         cb_res = await asyncio.to_thread(
-                            self._download_youtube_cobalt, url, temp_dir, resolution, False, progress_callback
+                            self._download_youtube_cobalt, clean_yt, temp_dir, resolution, False, progress_callback
                         )
                         if cb_res:
                             return cb_res
@@ -5218,6 +5477,16 @@ class MediaDownloader:
                         raise
                     except Exception as cb_err:
                         logger.warning(f"YouTube Cobalt fallback error: {cb_err}")
+                    try:
+                        pt_res = await asyncio.to_thread(
+                            self._download_youtube_pytubefix, clean_yt, temp_dir, resolution, False, progress_callback
+                        )
+                        if pt_res:
+                            return pt_res
+                    except DownloaderError:
+                        raise
+                    except Exception as pt_err:
+                        logger.warning(f"YouTube pytubefix fallback error: {pt_err}")
 
                 # 4. Fallback to specialized Pinterest handler (for image pins or pins with no video streams)
                 if is_pinterest_url(url) and Pinterest:
@@ -5416,10 +5685,11 @@ class MediaDownloader:
         try:
             info = await asyncio.to_thread(_download)
         except Exception as e:
-            if "youtube.com" in url.lower() or "youtu.be" in url.lower():
+            if is_youtube_url(url):
+                clean_yt = normalize_youtube_url(url)
                 try:
                     cb_audio = await asyncio.to_thread(
-                        self._download_youtube_cobalt, url, temp_dir, None, True, progress_callback
+                        self._download_youtube_cobalt, clean_yt, temp_dir, None, True, progress_callback
                     )
                     if cb_audio:
                         return cb_audio
@@ -5428,6 +5698,17 @@ class MediaDownloader:
                     raise
                 except Exception as cb_err:
                     logger.warning(f"YouTube Cobalt audio fallback error: {cb_err}")
+                try:
+                    pt_audio = await asyncio.to_thread(
+                        self._download_youtube_pytubefix, clean_yt, temp_dir, None, True, progress_callback
+                    )
+                    if pt_audio:
+                        return pt_audio
+                except DownloaderError:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    raise
+                except Exception as pt_err:
+                    logger.warning(f"YouTube pytubefix audio fallback error: {pt_err}")
             shutil.rmtree(temp_dir, ignore_errors=True)
             logger.error(f"Audio download failed: {e}")
             raise DownloaderError(f"Audio download failed: {e}")
