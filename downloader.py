@@ -13,6 +13,8 @@ import subprocess
 import http.cookiejar
 import math
 import uuid
+import base64
+import urllib.parse
 from urllib.parse import quote, unquote, urlparse, parse_qs
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Callable, Tuple
@@ -969,6 +971,22 @@ class MediaDownloader:
             }
 
         return opts
+
+    def _has_audio_stream(self, video_path: Path) -> bool:
+        """Check whether a video file contains an audio stream using FFmpeg."""
+        try:
+            if not video_path or not video_path.exists():
+                return False
+            proc = subprocess.run(
+                [FFMPEG_EXE, "-i", str(video_path)],
+                stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            return "Audio:" in (proc.stderr or "")
+        except Exception:
+            return True
 
     def _extract_video_thumbnail(self, video_path: Path, temp_dir: Path) -> Optional[Path]:
         """Extract a crisp preview frame from video using FFmpeg for Telegram."""
@@ -2715,11 +2733,17 @@ class MediaDownloader:
 
         meta_info = self._get_instagram_metadata(shortcode)
 
+        silent_fallback: Optional[Dict[str, Any]] = None
+
         # Strategy 1: SaveInsta Engine (works without cookies across reels, photos, carousels)
         try:
             si_res = self._download_instagram_saveinsta(canonical_url, shortcode, temp_dir, meta_info)
             if si_res:
-                return si_res
+                if si_res.get("type") == "video" and not self._has_audio_stream(si_res["file_path"]):
+                    logger.warning("SaveInsta returned video without audio for %s; trying next engine for audio...", shortcode)
+                    silent_fallback = si_res
+                else:
+                    return si_res
         except Exception as e:
             logger.debug("SaveInsta extraction failed for %s: %s", shortcode, e)
 
@@ -2727,7 +2751,12 @@ class MediaDownloader:
         try:
             cobalt_res = self._download_instagram_cobalt(canonical_url, shortcode, temp_dir, meta_info)
             if cobalt_res:
-                return cobalt_res
+                if cobalt_res.get("type") == "video" and not self._has_audio_stream(cobalt_res["file_path"]):
+                    logger.warning("Cobalt returned video without audio for %s; trying next engine for audio...", shortcode)
+                    if not silent_fallback:
+                        silent_fallback = cobalt_res
+                else:
+                    return cobalt_res
         except Exception as e:
             logger.debug("Cobalt instagram extraction failed for %s: %s", shortcode, e)
 
@@ -2812,17 +2841,18 @@ class MediaDownloader:
         except Exception as e:
             logger.debug("gallery-dl instagram extraction failed for %s: %s", shortcode, e)
 
-        # Strategy 3: yt-dlp with TLS browser impersonation
+        # Strategy 3: yt-dlp with TLS browser impersonation (explicitly merge video + audio)
         try:
             ydl_opts = self._get_ydl_base_opts(use_cookies=True)
             ydl_opts.update({
                 "paths": {"home": temp_dir.as_posix()},
                 "outtmpl": {"default": "%(id).30s.%(ext)s"},
-                "format": "best",
+                "format": "bestvideo+bestaudio/best",
+                "merge_output_format": "mp4",
             })
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(canonical_url, download=True)
-            files = [f for f in temp_dir.glob("*") if f.is_file()]
+            files = [f for f in temp_dir.glob("*") if f.is_file() and not f.name.startswith(("ig_si_", "ig_cobalt_"))]
             vid_files = [f for f in files if f.suffix.lower() in VIDEO_EXTS]
             img_files = [f for f in files if f.suffix.lower() in IMAGE_EXTS]
             if vid_files:
@@ -3079,6 +3109,9 @@ class MediaDownloader:
                                 }
             except Exception as e:
                 logger.debug("Instagram oEmbed API failed for %s: %s", shortcode, e)
+
+        if silent_fallback and silent_fallback.get("file_path") and Path(silent_fallback["file_path"]).exists():
+            return silent_fallback
 
         return None
 
@@ -4877,6 +4910,7 @@ class MediaDownloader:
                 "paths": {"home": temp_dir.as_posix()},
                 "outtmpl": {"default": "%(id).30s.%(ext)s"},
                 "format": att.get("fmt", format_spec),
+                "merge_output_format": "mp4",
             })
             if progress_callback:
                 cur_opts["progress_hooks"] = ydl_opts.get("progress_hooks", [])
