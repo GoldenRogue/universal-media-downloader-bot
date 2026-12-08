@@ -153,7 +153,7 @@ def format_media_caption_title(title: str, icon: str = "🎬", max_len: int = 80
     if len(clean) > max_len:
         clean = clean[: max_len - 3].rstrip() + "..."
     escaped = html.escape(clean)
-    if len(clean) > 140 or clean.count("\n") >= 3:
+    if len(clean) > 80 or clean.count("\n") >= 2:
         return f"{icon} <blockquote expandable>{escaped}</blockquote>"
     return f"{icon} <b>{escaped}</b>"
 
@@ -984,7 +984,7 @@ async def execute_download(
                                     chat_id=chat_id,
                                     text=(
                                         f"✨ <b>دانلود تکمیل شد!</b>\n\n"
-                                        f"📸 <b>{html.escape(title[:100])}</b>\n"
+                                        f"{format_media_caption_title(title, '📸')}\n"
                                         f"▫️ <b>پلتفرم:</b> {html.escape(platform)} ({item_count} فایل)\n"
                                         f"▫️ <b>حجم کل:</b> {filesize_mb:.1f} MB"
                                     ),
@@ -1045,10 +1045,8 @@ async def execute_download(
                     desc = result.get("description", "")
                     source_url = result.get("source_url") or target_url
 
-                    caption = f"📰 <b>{html.escape(title[:120])}</b>"
-                    if desc:
-                        clean_desc = desc[:300] + ("..." if len(desc) > 300 else "")
-                        caption += f"\n\n<i>{html.escape(clean_desc)}</i>"
+                    full_art_text = f"{title}\n\n{desc}" if desc else title
+                    caption = format_media_caption_title(full_art_text, "📰")
                     caption += f"\n\n▫️ <b>منبع:</b> {html.escape(platform)}"
 
                     article_keyboard = None
@@ -1139,7 +1137,7 @@ async def execute_download(
                             for part_idx, part_path in enumerate(file_paths):
                                 part_size_mb = part_path.stat().st_size / (1024 * 1024)
                                 part_caption = (
-                                    f"🎬 <b>{html.escape(title[:85])}</b> (پارت {part_idx + 1}/{total_parts})\n\n"
+                                    f"{format_media_caption_title(title, '🎬', max_len=700)} (پارت {part_idx + 1}/{total_parts})\n\n"
                                     f"▫️ <b>پلتفرم:</b> {html.escape(platform)}{res_line}\n"
                                     f"▫️ <b>حجم پارت:</b> {part_size_mb:.1f} MB (کل: {filesize_mb:.1f} MB)\n\n"
                                     f"✂️ <i>تقسیم خودکار بدون افت کیفیت</i>"
@@ -1283,7 +1281,7 @@ async def execute_download(
                                             for part_idx, part_path in enumerate(split_parts):
                                                 part_size_mb = part_path.stat().st_size / (1024 * 1024)
                                                 part_caption = (
-                                                    f"🎬 <b>{html.escape(title[:85])}</b> (پارت {part_idx + 1}/{total_parts})\n\n"
+                                                    f"{format_media_caption_title(title, '🎬', max_len=700)} (پارت {part_idx + 1}/{total_parts})\n\n"
                                                     f"▫️ <b>پلتفرم:</b> {html.escape(platform)}{res_line}\n"
                                                     f"▫️ <b>حجم پارت:</b> {part_size_mb:.1f} MB\n\n"
                                                     f"✂️ <i>تقسیم خودکار ویدیو</i>"

@@ -1032,6 +1032,7 @@ class MediaDownloader:
         self,
         use_cookies: bool = True,
         youtube_clients: Optional[List[str]] = None,
+        use_proxy: bool = True,
     ) -> Dict[str, Any]:
         """Base options for yt-dlp with anti-bot bypass configuration and fast streaming."""
         opts = {
@@ -1049,12 +1050,13 @@ class MediaDownloader:
             },
         }
 
-        # Use local WARP SOCKS5 proxy if configured
-        proxy_url = os.getenv("YTDLP_PROXY", "").strip()
-        if not proxy_url and os.getenv("WARP_PRIVATE_KEY", "").strip():
-            proxy_url = "socks5://127.0.0.1:40000"
-        if proxy_url:
-            opts["proxy"] = proxy_url
+        # Use local WARP SOCKS5 proxy if configured and enabled for this attempt
+        if use_proxy:
+            proxy_url = os.getenv("YTDLP_PROXY", "").strip()
+            if not proxy_url and os.getenv("WARP_PRIVATE_KEY", "").strip():
+                proxy_url = "socks5://127.0.0.1:40000"
+            if proxy_url:
+                opts["proxy"] = proxy_url
 
         # Check for valid cookies file
         cookie_file = getattr(config, "COOKIES_FILE", None)
@@ -1063,11 +1065,14 @@ class MediaDownloader:
             opts["cookiefile"] = str(cookie_file)
             has_cookies = True
 
-        try:
-            from yt_dlp.networking.impersonate import ImpersonateTarget
-            opts["impersonate"] = ImpersonateTarget.from_str("chrome")
-        except Exception:
-            pass
+        non_web_clients = {"android_vr", "android", "ios", "tv", "tv_samsung", "tv_embedded", "visionos"}
+        is_non_web = bool(youtube_clients and all(c in non_web_clients for c in youtube_clients))
+        if not is_non_web:
+            try:
+                from yt_dlp.networking.impersonate import ImpersonateTarget
+                opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+            except Exception:
+                pass
 
         opts["extractor_args"] = {
             "instagram": {
@@ -4792,8 +4797,9 @@ class MediaDownloader:
             proxy_url = "socks5://127.0.0.1:40000"
         proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
 
-        clients_to_try = ["ANDROID_VR", "IOS", "TV_SIMPLY", "WEB"]
-        for client in clients_to_try:
+        proxy_modes = [proxies, None] if proxies else [None]
+        clients_to_try = [(c, pm) for pm in proxy_modes for c in ("VISION_OS", "ANDROID_VR", "IOS", "TV_SIMPLY")]
+        for client, cur_proxies in clients_to_try:
             try:
                 def _on_prog(stream, chunk, bytes_remaining):
                     if progress_callback and stream and stream.filesize:
@@ -4810,7 +4816,7 @@ class MediaDownloader:
                 yt = PytubeYouTube(
                     clean_url,
                     client=client,
-                    proxies=proxies,
+                    proxies=cur_proxies,
                     on_progress_callback=_on_prog,
                 )
                 title = yt.title or ("YouTube Audio" if audio_only else "YouTube Video")
@@ -4847,24 +4853,42 @@ class MediaDownloader:
                         "filesize_mb": filesize_mb,
                     }
 
-                # Video: try progressive mp4 at or below requested resolution first
-                prog_streams = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc()
-                chosen = None
-                if resolution and resolution > 0:
-                    for s in prog_streams:
-                        try:
-                            h = int((s.resolution or "0p").rstrip("p"))
-                            if h <= resolution:
-                                chosen = s
-                                break
-                        except Exception:
-                            pass
-                if not chosen:
-                    chosen = prog_streams.first()
-                if not chosen:
-                    continue
+                # Video: try adaptive video+audio at requested resolution first, then progressive mp4
+                out_file = None
+                target_res = resolution if (resolution and resolution > 0) else 720
+                adap_vids = yt.streams.filter(adaptive=True, only_video=True, file_extension="mp4").order_by("resolution").desc()
+                v_stream = None
+                for s in adap_vids:
+                    try:
+                        h = int((s.resolution or "0p").rstrip("p"))
+                        if h <= target_res:
+                            v_stream = s
+                            break
+                    except Exception:
+                        pass
+                a_stream = yt.streams.get_audio_only()
+                if v_stream and a_stream:
+                    v_raw = Path(v_stream.download(output_path=str(temp_dir), filename=f"pt_v_{uuid.uuid4().hex[:6]}.mp4"))
+                    a_raw = Path(a_stream.download(output_path=str(temp_dir), filename=f"pt_a_{uuid.uuid4().hex[:6]}.m4a"))
+                    merged = temp_dir / f"pt_{uuid.uuid4().hex[:8]}.mp4"
+                    subprocess.run(
+                        [FFMPEG_EXE, "-y", "-i", str(v_raw), "-i", str(a_raw), "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", str(merged)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=True,
+                        timeout=120,
+                    )
+                    v_raw.unlink(missing_ok=True)
+                    a_raw.unlink(missing_ok=True)
+                    if merged.exists() and merged.stat().st_size > 1024:
+                        out_file = merged
 
-                out_file = Path(chosen.download(output_path=str(temp_dir), filename=f"pt_{uuid.uuid4().hex[:8]}.mp4"))
+                if not out_file:
+                    prog_streams = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc()
+                    chosen = prog_streams.first()
+                    if not chosen:
+                        continue
+                    out_file = Path(chosen.download(output_path=str(temp_dir), filename=f"pt_{uuid.uuid4().hex[:8]}.mp4"))
                 if not out_file.exists() or out_file.stat().st_size < 1024:
                     continue
 
@@ -5136,25 +5160,27 @@ class MediaDownloader:
 
             ydl_opts["progress_hooks"] = [_hook]
 
-        is_youtube = ("youtube.com" in url.lower() or "youtu.be" in url.lower())
+        is_youtube = is_youtube_url(url)
+        if is_youtube:
+            url = normalize_youtube_url(url)
         has_cookies = self._is_valid_cookie_file(getattr(config, "COOKIES_FILE", None))
         single_file_spec = f"best[height<={resolution}][ext=mp4]/best[height<={resolution}]/best" if (resolution and resolution > 0) else "best[ext=mp4]/best"
 
-        if is_youtube and has_cookies:
+        if is_youtube:
             attempts = [
-                {"use_cookies": False, "clients": ["android_vr", "tv"], "fmt": single_file_spec},
-                {"use_cookies": True, "clients": ["tv", "web_embedded"], "fmt": format_spec},
-                {"use_cookies": False, "clients": ["android_vr"], "fmt": format_spec},
-                {"use_cookies": True, "clients": ["mweb", "web"], "fmt": single_file_spec},
-                {"use_cookies": False, "clients": ["android", "ios"], "fmt": single_file_spec},
+                {"use_cookies": True, "clients": ["tv", "web_embedded"], "fmt": format_spec, "use_proxy": True},
+                {"use_cookies": False, "clients": ["tv_samsung", "visionos", "android_vr"], "fmt": format_spec, "use_proxy": True},
+                {"use_cookies": False, "clients": ["android_vr", "tv"], "fmt": single_file_spec, "use_proxy": True},
+                {"use_cookies": True, "clients": ["web_safari", "mweb"], "fmt": format_spec, "use_proxy": True},
+                {"use_cookies": True, "clients": ["tv", "web_embedded"], "fmt": format_spec, "use_proxy": False},
+                {"use_cookies": False, "clients": ["tv_samsung", "android_vr"], "fmt": single_file_spec, "use_proxy": False},
             ]
+            if not has_cookies:
+                attempts = [a for a in attempts if not a["use_cookies"]]
         else:
-            attempts = [{"use_cookies": True, "clients": None, "fmt": format_spec}]
+            attempts = [{"use_cookies": True, "clients": None, "fmt": format_spec, "use_proxy": True}]
             if has_cookies:
-                attempts.append({"use_cookies": False, "clients": None, "fmt": format_spec})
-            if is_youtube:
-                attempts.append({"use_cookies": False, "clients": ["android_vr", "tv"], "fmt": single_file_spec})
-                attempts.append({"use_cookies": False, "clients": ["web", "mweb"], "fmt": single_file_spec})
+                attempts.append({"use_cookies": False, "clients": None, "fmt": format_spec, "use_proxy": True})
 
         info = None
         ytdl_dl_err = None
@@ -5163,6 +5189,7 @@ class MediaDownloader:
             cur_opts = self._get_ydl_base_opts(
                 use_cookies=att["use_cookies"],
                 youtube_clients=att["clients"],
+                use_proxy=att.get("use_proxy", True),
             )
             cur_opts.update({
                 "paths": {"home": temp_dir.as_posix()},
