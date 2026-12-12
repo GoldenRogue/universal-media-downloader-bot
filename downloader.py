@@ -1039,6 +1039,10 @@ class MediaDownloader:
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "concurrent_fragment_downloads": 2,
+            "retries": 5,
+            "fragment_retries": 5,
+            "socket_timeout": 30,
             "restrictfilenames": True,
             "windowsfilenames": True,
             "trim_file_name": 50,
@@ -4702,9 +4706,9 @@ class MediaDownloader:
             return None
 
         try:
-            threshold_mb = float(os.getenv("COMPRESS_ABOVE_MB", "20"))
+            threshold_mb = float(os.getenv("COMPRESS_ABOVE_MB", "0"))
         except ValueError:
-            threshold_mb = 20.0
+            threshold_mb = 0.0
 
         if threshold_mb <= 0:
             return None
@@ -5499,12 +5503,16 @@ class MediaDownloader:
         resolution: Optional[int] = None,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
-        """Download media and apply smart visually-lossless compression for videos above COMPRESS_ABOVE_MB."""
+        """Download media and apply smart visually-lossless compression when enabled."""
         result = await self._download_media_core(url, resolution=resolution, progress_callback=progress_callback)
         if result and result.get("type") == "video" and not result.get("is_compressed") and not result.get("is_split"):
             dir_path = result.get("dir_path") or (Path(result["file_path"]).parent if result.get("file_path") else None)
             if dir_path:
-                result = await asyncio.to_thread(self._apply_smart_compression, result, Path(dir_path))
+                try:
+                    result = await asyncio.to_thread(self._apply_smart_compression, result, Path(dir_path))
+                except Exception:
+                    shutil.rmtree(Path(dir_path), ignore_errors=True)
+                    raise
         return result
 
     async def _download_media_core(

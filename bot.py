@@ -69,7 +69,7 @@ logger = logging.getLogger(__name__)
 downloader = MediaDownloader()
 
 # Concurrency limiter to protect host from CPU/memory exhaustion
-MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3"))
+MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "1"))
 download_semaphore: Optional[asyncio.Semaphore] = None
 
 # Anti-spam per-user cooldown (in seconds)
@@ -119,11 +119,25 @@ url_sessions: Dict[str, Dict[str, Any]] = {}
 
 
 def cleanup_expired_sessions() -> None:
-    """Purge sessions older than 1 hour to prevent memory buildup."""
+    """Purge sessions, completed tasks, and old cooldown records to keep RAM low."""
     now = time.time()
-    expired = [sid for sid, data in url_sessions.items() if now - data.get("time", 0) > 3600]
+    expired = [sid for sid, data in url_sessions.items() if now - data.get("time", 0) > 1800]
     for sid in expired:
         url_sessions.pop(sid, None)
+
+    done_tids = [
+        tid for tid, info in active_download_tasks.items()
+        if not info.get("task") or info["task"].done()
+    ]
+    for tid in done_tids:
+        active_download_tasks.pop(tid, None)
+
+    stale_users = [
+        uid for uid, ts in user_last_request.items()
+        if now - ts > max(300, USER_COOLDOWN_SECONDS * 10)
+    ]
+    for uid in stale_users:
+        user_last_request.pop(uid, None)
 
 
 # Platforms that proceed directly without Yes/No confirmation
@@ -1330,6 +1344,7 @@ async def execute_download(
                 # Cleanup temp files
                 if dir_path:
                     downloader.cleanup(dir_path)
+                cleanup_expired_sessions()
                 try:
                     await status_msg.delete()
                 except Exception:
