@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 # Install FFmpeg, curl, and wireproxy
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -12,11 +12,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install Python dependencies + PySocks for SOCKS5 proxy + latest yt-dlp
+# Install Python dependencies with zero cache to save disk space
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt && \
-    pip install --no-cache-dir -U yt-dlp PySocks
+    rm -rf /root/.cache/pip /tmp/*
 
 # Copy project files
 COPY . .
@@ -24,10 +24,10 @@ COPY . .
 # Ensure clean downloads directory exists
 RUN mkdir -p downloads
 
-# Startup script: launch wireproxy if WARP_PRIVATE_KEY is set, then run bot
+# Startup script: launch wireproxy if WARP_PRIVATE_KEY is set, then run bot unbuffered
 CMD sh -c 'if [ -n "$WARP_PRIVATE_KEY" ]; then \
   printf "[Interface]\nPrivateKey = %s\nAddress = 172.16.0.2/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\nEndpoint = 162.159.192.1:2408\nAllowedIPs = 0.0.0.0/0\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n" "$WARP_PRIVATE_KEY" > /tmp/wireproxy.conf && \
   wireproxy -c /tmp/wireproxy.conf & \
   sleep 2; \
 fi; \
-python bot.py'
+python -u bot.py'

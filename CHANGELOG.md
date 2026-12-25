@@ -1,3 +1,16 @@
+## [3.0.0] - 2026-12-25
+### Added
+- **MTProto Hybrid Uploader (Telethon):** Single-part uploads up to **2,000 MB (2 GB)** for videos, audio, and documents using `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` with live upload progress and `MemorySession` (zero SQLite disk lock).
+- **True Concurrent Updates:** Enabled `concurrent_updates(True)` in `python-telegram-bot` so multiple downloads run simultaneously (up to `MAX_CONCURRENT_DOWNLOADS`) while commands (`/ping`, `/stop`, cancel buttons) stay responsive.
+- **TikTok Photo Carousels:** Full support for downloading TikTok `/photo/` slideshows as a single grouped Telegram album with collapsible captions.
+
+### Fixed
+- Fixed TikTok `/photo/` post URLs being misclassified as profile picture links in `parse_profile_input`.
+- Fixed album delivery fallback so multi-photo posts stay grouped in a single album message.
+- Updated `config.py`, `analytics.py`, `.env.example`, `Dockerfile`, and `render.yaml` for Altare.gg / low-disk container environments and full Persian UI consistency.
+
+---
+
 # Changelog
 
 All notable changes to this project are documented here.

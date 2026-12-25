@@ -333,7 +333,7 @@ def get_analytics_summary() -> Dict[str, Any]:
 
 
 def format_admin_dashboard() -> str:
-    """Generate HTML formatted dashboard message for admin."""
+    """Generate Persian HTML formatted dashboard message for admin."""
     summary = get_analytics_summary()
 
     total_users = summary["total_users"]
@@ -347,7 +347,7 @@ def format_admin_dashboard() -> str:
         for plat, count in summary["platforms"][:7]:
             pct = (count / total_downloads * 100) if total_downloads > 0 else 0
             plat_lines.append(f"• <b>{plat}:</b> {count:,} (<i>{pct:.1f}%</i>)")
-    plat_text = "\n".join(plat_lines) if plat_lines else "<i>No downloads recorded yet.</i>"
+    plat_text = "\n".join(plat_lines) if plat_lines else "<i>هنوز دانلودی ثبت نشده است.</i>"
 
     mt = summary["media_types"]
     vid_c = mt.get("video", 0)
@@ -357,14 +357,14 @@ def format_admin_dashboard() -> str:
     art_c = mt.get("article", 0)
 
     format_lines = [
-        f"• 🎬 <b>Videos:</b> {vid_c:,}",
-        f"• 🎵 <b>MP3 Audio:</b> {aud_c:,}",
-        f"• 📸 <b>Photos / Carousels:</b> {pho_c:,}",
+        f"• 🎬 <b>ویدیو:</b> {vid_c:,}",
+        f"• 🎵 <b>صوت MP3:</b> {aud_c:,}",
+        f"• 📸 <b>تصویر / آلبوم:</b> {pho_c:,}",
     ]
     if doc_c > 0:
-        format_lines.append(f"• 📦 <b>Documents / Files:</b> {doc_c:,}")
+        format_lines.append(f"• 📦 <b>فایل / سند:</b> {doc_c:,}")
     if art_c > 0:
-        format_lines.append(f"• 📰 <b>Articles:</b> {art_c:,}")
+        format_lines.append(f"• 📰 <b>مقاله:</b> {art_c:,}")
     formats_text = "\n".join(format_lines)
 
     recent_lines = []
@@ -372,38 +372,38 @@ def format_admin_dashboard() -> str:
         uname = f"@{u['username']}" if u.get("username") else (u.get("first_name") or f"ID:{u.get('id')}")
         dls = u.get("downloads", 0)
         time_ago = _time_ago(u.get("last_seen", ""))
-        recent_lines.append(f"{idx}. <b>{uname}</b> — {dls} dls ({time_ago})")
-    recent_text = "\n".join(recent_lines) if recent_lines else "<i>No users yet.</i>"
+        recent_lines.append(f"{idx}. <b>{uname}</b> — {dls} دانلود ({time_ago})")
+    recent_text = "\n".join(recent_lines) if recent_lines else "<i>هنوز کاربری ثبت نشده است.</i>"
 
     return (
-        "📊 <b>Bot Analytics & User Dashboard</b>\n"
+        "📊 <b>داشبورد آمار و کاربران ربات</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"👥 <b>Total Users:</b> <code>{total_users:,}</code>\n"
-        f"⚡ <b>Active Today (24h):</b> <code>{active_today:,}</code>\n"
-        f"📅 <b>Active This Week (7d):</b> <code>{active_week:,}</code>\n"
-        f"📥 <b>Total Downloads:</b> <code>{total_downloads:,}</code>\n"
-        f"💬 <b>Total Interactions:</b> <code>{total_interactions:,}</code>\n\n"
-        "🌐 <b>Downloads by Platform:</b>\n"
+        f"👥 <b>کل کاربران:</b> <code>{total_users:,}</code>\n"
+        f"⚡ <b>فعال امروز (۲۴ ساعت):</b> <code>{active_today:,}</code>\n"
+        f"📅 <b>فعال این هفته (۷ روز):</b> <code>{active_week:,}</code>\n"
+        f"📥 <b>کل دانلودها:</b> <code>{total_downloads:,}</code>\n"
+        f"💬 <b>کل تعاملات:</b> <code>{total_interactions:,}</code>\n\n"
+        "🌐 <b>دانلودها بر اساس پلتفرم:</b>\n"
         f"{plat_text}\n\n"
-        "📦 <b>Media Formats:</b>\n"
+        "📦 <b>فرمت‌های مدیا:</b>\n"
         f"{formats_text}\n\n"
-        "🕒 <b>Recent Users:</b>\n"
+        "🕒 <b>آخرین کاربران:</b>\n"
         f"{recent_text}\n\n"
-        "💡 <i>Tip: Send <code>/broadcast &lt;message&gt;</code> to send an announcement to all users.</i>"
+        "💡 <i>برای ارسال پیام همگانی از دستور <code>/broadcast &lt;متن&gt;</code> استفاده کنید.</i>"
     )
 
 
 def format_public_dashboard() -> str:
-    """Generate public community stats for regular users."""
+    """Generate Persian public community stats for regular users."""
     summary = get_analytics_summary()
     total_users = summary["total_users"]
     total_downloads = summary["total_downloads"]
 
     return (
-        "📊 <b>Universal Media Downloader Statistics</b>\n"
+        "📊 <b>آمار ربات دانلودر همه‌کاره مدیا</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"👥 <b>Registered users:</b> <code>{total_users:,}</code>\n"
-        f"📥 <b>Recorded downloads:</b> <code>{total_downloads:,}</code>\n"
-        "⚡ <b>Supported:</b> Instagram, YouTube, TikTok, Pinterest, X, Reddit & 1,000+ sites\n\n"
-        "💬 <i>Enjoying the bot? Share it with friends or add it to your group chats!</i>"
+        f"👥 <b>کاربران ثبت‌شده:</b> <code>{total_users:,}</code>\n"
+        f"📥 <b>دانلودهای انجام‌شده:</b> <code>{total_downloads:,}</code>\n"
+        "⚡ <b>پلتفرم‌ها:</b> اینستاگرام، یوتیوب، تیک‌تاک، پینترست، ردیت و صدها سایت دیگر\n\n"
+        "💬 <i>ربات را با دوستانتان به اشتراک بگذارید یا به گروه‌ها اضافه کنید!</i>"
     )

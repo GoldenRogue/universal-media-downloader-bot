@@ -22,7 +22,7 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent
 
 # Application Version
-BOT_VERSION = "2.8.1"
+BOT_VERSION = "3.0.0"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
@@ -33,8 +33,9 @@ DISKWALA_API_KEY = os.getenv("DISKWALA_API_KEY", "").strip()
 DISKWALA_API_URL = os.getenv("DISKWALA_API_URL", "").strip()
 
 # Admin contact information
-ADMIN_USERNAME = "@Everydaydreamer"
-ADMIN_LINK = "https://t.me/Everydaydreamer"
+_ADMIN_HANDLE = os.getenv("ADMIN_USERNAME", "Everydaydreamer").strip().lstrip("@") or "Everydaydreamer"
+ADMIN_USERNAME = f"@{_ADMIN_HANDLE}"
+ADMIN_LINK = f"https://t.me/{_ADMIN_HANDLE}"
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 ADMIN_USER_IDS = set()
 if ADMIN_ID:
@@ -84,9 +85,27 @@ def is_local_api_active() -> bool:
         return False
 
 
+def is_mtproto_active() -> bool:
+    """Check if Telethon MTProto hybrid uploader is configured and available."""
+    if os.getenv("DISABLE_MTPROTO_UPLOAD", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
+        return False
+    try:
+        if int(TELEGRAM_API_ID) <= 0:
+            return False
+    except ValueError:
+        return False
+    try:
+        import telethon  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def get_max_upload_mb() -> float:
     """Return the verified maximum upload ceiling in MB supported by the active server."""
-    if is_local_api_active() and MAX_FILE_SIZE_MB > 50.0:
+    if (is_local_api_active() or is_mtproto_active()) and MAX_FILE_SIZE_MB > 50.0:
         return float(MAX_FILE_SIZE_MB)
     return 50.0
 
@@ -97,7 +116,7 @@ AUTO_SPLIT_OVERSIZED_VIDEOS = os.getenv("AUTO_SPLIT_OVERSIZED_VIDEOS", "true").l
 ENABLE_VIDEO_COMPRESSION = os.getenv("ENABLE_VIDEO_COMPRESSION", "false").lower() in ("1", "true", "yes")
 
 # Forced channel membership (set to empty or "none" to disable)
-FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "@Bootscreen").strip()
+FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "").strip()
 
 # Promotional recommended channels (Non-forced output recommendation, disabled by default)
 PROMO_CHANNELS_ENABLED = os.getenv("PROMO_CHANNELS_ENABLED", "false").lower() in ("1", "true", "yes")

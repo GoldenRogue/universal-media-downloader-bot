@@ -4,15 +4,18 @@ services:
     runtime: python
     plan: free
     region: oregon
-    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
-    startCommand: python bot.py
+    buildCommand: pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt
+    startCommand: python -u bot.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: FORCE_SUB_CHANNEL
-        value: "@Bootscreen"
+      - key: TELEGRAM_API_ID
+        sync: false
+      - key: TELEGRAM_API_HASH
+        sync: false
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "1"
       - key: AUTO_SPLIT_OVERSIZED_VIDEOS
         value: "true"
-      - key: MAX_FILE_SIZE_MB
-        value: "50"
-
+      - key: COMPRESS_ABOVE_MB
+        value: "0"
