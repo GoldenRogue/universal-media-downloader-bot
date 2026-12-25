@@ -953,6 +953,68 @@ class MediaDownloader:
             self.download_dir = download_dir
         self.download_dir.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def _is_mtproto_configured() -> bool:
+        """Return True if Telethon is installed and TELEGRAM_API_ID/HASH are configured."""
+        if os.getenv("DISABLE_MTPROTO_UPLOAD", "").strip().lower() in ("1", "true", "yes"):
+            return False
+        api_id_raw = os.getenv("TELEGRAM_API_ID", "").strip() or str(getattr(config, "TELEGRAM_API_ID", "") or "").strip()
+        api_hash = os.getenv("TELEGRAM_API_HASH", "").strip() or str(getattr(config, "TELEGRAM_API_HASH", "") or "").strip()
+        if not api_id_raw or not api_hash:
+            return False
+        try:
+            if int(api_id_raw) <= 0:
+                return False
+        except ValueError:
+            return False
+        try:
+            import telethon  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    def _get_effective_upload_limit_mb(self) -> float:
+        """Return effective single-file upload limit in MB (2000 MB for Local Bot API or MTProto, else 50 MB)."""
+        if getattr(config, "LOCAL_BOT_API_URL", ""):
+            return max(float(getattr(config, "MAX_FILE_SIZE_MB", 2000.0)), 2000.0)
+        if self._is_mtproto_configured():
+            return 2000.0
+        if hasattr(config, "get_max_upload_mb"):
+            try:
+                return float(config.get_max_upload_mb())
+            except Exception:
+                pass
+        return float(getattr(config, "MAX_FILE_SIZE_MB", 50.0))
+
+    @staticmethod
+    def probe_video_metadata(video_path: Path) -> Tuple[Optional[int], Optional[int], int]:
+        """Probe (width, height, duration_sec) from a video file using FFmpeg."""
+        width: Optional[int] = None
+        height: Optional[int] = None
+        duration = 0
+        try:
+            if not video_path or not video_path.exists():
+                return (None, None, 0)
+            proc = subprocess.run(
+                [FFMPEG_EXE, "-i", str(video_path)],
+                stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            err = proc.stderr or ""
+            m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", err)
+            if m_dur:
+                h, mn, s = m_dur.groups()
+                duration = int(int(h) * 3600 + int(mn) * 60 + float(s))
+            m_dim = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})[\s,\[]", err)
+            if m_dim:
+                width = int(m_dim.group(1))
+                height = int(m_dim.group(2))
+        except Exception:
+            pass
+        return (width, height, duration)
+
     def cleanup_stale_dirs(self, max_age_seconds: int = 7200) -> int:
         """Remove abandoned temporary download directories older than max_age_seconds."""
         removed = 0
@@ -1204,7 +1266,7 @@ class MediaDownloader:
             downloaded_path = files[0]
 
         filesize_mb = downloaded_path.stat().st_size / (1024 * 1024)
-        if filesize_mb > config.MAX_FILE_SIZE_MB:
+        if filesize_mb > self._get_effective_upload_limit_mb():
             raise DownloaderError(f"File is too large for Telegram ({filesize_mb:.1f} MB > {config.MAX_FILE_SIZE_MB:.0f} MB limit).")
 
         # Strictly determine output type by actual saved file extension
@@ -1274,7 +1336,7 @@ class MediaDownloader:
             )
 
             # Effective upload limit for a single file on Telegram
-            active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else (2000.0 if config.LOCAL_BOT_API_URL else 50.0)
+            active_limit = self._get_effective_upload_limit_mb()
             upload_limit_mb = 48.0 if active_limit <= 50.0 else (active_limit - 10.0)
 
             # Helper to pick the absolute highest bitrate MP4 variant (4K, 1080p, 720p)
@@ -2237,18 +2299,20 @@ class MediaDownloader:
                 except Exception:
                     thumb_file = None
 
-            # 2. Check for Photo Carousel / Slide Images
+            # 2. Check for Photo Carousel / Slide Images (single album message, sanitized)
             images = tt_data.get("images") or []
             if images:
                 img_paths = []
-                for idx, img_url in enumerate(images):
+                for idx, img_url in enumerate(images[:10]):
                     try:
                         i_resp = requests.get(img_url, headers=headers, timeout=15)
-                        if i_resp.status_code == 200:
-                            i_path = temp_dir / f"tiktok_{vid_id}_{idx+1}.jpg"
-                            with open(i_path, "wb") as f:
+                        if i_resp.status_code == 200 and i_resp.content:
+                            raw_path = temp_dir / f"tiktok_{vid_id}_{idx+1}.jpg"
+                            with open(raw_path, "wb") as f:
                                 f.write(i_resp.content)
-                            img_paths.append(i_path)
+                            clean_img = sanitize_image_file(raw_path) or raw_path
+                            if clean_img.exists() and clean_img.stat().st_size > 100:
+                                img_paths.append(clean_img)
                     except Exception as e:
                         logger.debug(f"Failed to download TikTok slide image {idx}: {e}")
 
@@ -2309,7 +2373,7 @@ class MediaDownloader:
             if not thumb_file:
                 thumb_file = self._extract_video_thumbnail(video_path, temp_dir)
 
-            if filesize_mb > config.MAX_FILE_SIZE_MB and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
+            if filesize_mb > self._get_effective_upload_limit_mb() and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
                 split_parts = self._split_video_into_parts(video_path, temp_dir)
                 if len(split_parts) > 1:
                     parts = split_parts
@@ -4810,14 +4874,13 @@ class MediaDownloader:
             return []
 
         # Determine target part size safely under Telegram's upload ceiling
+        eff_limit = self._get_effective_upload_limit_mb()
         if target_part_size_mb and target_part_size_mb > 0:
             limit_mb = target_part_size_mb
-        elif hasattr(config, "get_max_upload_mb") and config.get_max_upload_mb() > 50.0:
-            limit_mb = min(float(config.get_max_upload_mb()) - 50.0, 1950.0)
-        elif config.LOCAL_BOT_API_URL and getattr(config, "MAX_FILE_SIZE_MB", 50) > 50:
-            limit_mb = min(float(config.MAX_FILE_SIZE_MB) - 50.0, 1950.0)
+        elif eff_limit > 50.0:
+            limit_mb = min(eff_limit - 50.0, 1950.0)
         else:
-            limit_mb = 44.0  # Ultra-safe margin strictly under Telegram Cloud 50 MiB limit
+            limit_mb = 45.0  # Ultra-safe margin strictly under Telegram Cloud 50 MiB limit
 
         filesize_mb = input_path.stat().st_size / (1024 * 1024)
         if filesize_mb <= limit_mb:
@@ -4947,7 +5010,7 @@ class MediaDownloader:
                     if not mp3_path.exists() or mp3_path.stat().st_size < 1024:
                         continue
                     filesize_mb = mp3_path.stat().st_size / (1024 * 1024)
-                    if filesize_mb > config.MAX_FILE_SIZE_MB:
+                    if filesize_mb > self._get_effective_upload_limit_mb():
                         raise DownloaderError(f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {config.MAX_FILE_SIZE_MB:.0f} MB limit).")
                     return {
                         "type": "audio",
@@ -5000,7 +5063,7 @@ class MediaDownloader:
                     continue
 
                 filesize_mb = out_file.stat().st_size / (1024 * 1024)
-                active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else (2000.0 if config.LOCAL_BOT_API_URL else 50.0)
+                active_limit = self._get_effective_upload_limit_mb()
                 out_files = [out_file]
                 is_compressed = False
                 is_split = False
@@ -5146,7 +5209,7 @@ class MediaDownloader:
                     title = Path(safe_name).stem or ("YouTube Audio" if audio_only else "YouTube Video")
 
                     if audio_only:
-                        if filesize_mb > config.MAX_FILE_SIZE_MB:
+                        if filesize_mb > self._get_effective_upload_limit_mb():
                             raise DownloaderError(
                                 f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {config.MAX_FILE_SIZE_MB:.0f} MB limit)."
                             )
@@ -5161,7 +5224,7 @@ class MediaDownloader:
                             "filesize_mb": filesize_mb,
                         }
 
-                    active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else (2000.0 if config.LOCAL_BOT_API_URL else 50.0)
+                    active_limit = self._get_effective_upload_limit_mb()
                     target_file = dest
                     out_files = [target_file]
                     is_compressed = False
@@ -5421,7 +5484,7 @@ class MediaDownloader:
         is_compressed = False
         is_split = False
 
-        active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else (2000.0 if config.LOCAL_BOT_API_URL else 50.0)
+        active_limit = self._get_effective_upload_limit_mb()
 
         # Check Telegram file limit: attempt optional compression or zero-loss auto-splitting
         if filesize_mb > active_limit:
@@ -5443,7 +5506,7 @@ class MediaDownloader:
                     split_parts = self._split_video_into_parts(
                         target_file,
                         temp_dir,
-                        target_part_size_mb=(44.0 if active_limit <= 50.0 else None),
+                        target_part_size_mb=(45.0 if active_limit <= 50.0 else None),
                         duration=duration,
                     )
                     if len(split_parts) > 1:
@@ -5873,7 +5936,7 @@ class MediaDownloader:
         target_file = mp3_files[0]
         filesize_mb = target_file.stat().st_size / (1024 * 1024)
 
-        if filesize_mb > config.MAX_FILE_SIZE_MB:
+        if filesize_mb > self._get_effective_upload_limit_mb():
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise DownloaderError(f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {config.MAX_FILE_SIZE_MB:.0f} MB limit).")
 

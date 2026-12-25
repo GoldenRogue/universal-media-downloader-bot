@@ -29,6 +29,29 @@ from telegram.ext import (
     filters,
 )
 
+# Optional Telethon MTProto client for single-part uploads > 48 MB (up to 2 GB)
+try:
+    from telethon import TelegramClient, Button as TgButton
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import (
+        DocumentAttributeVideo,
+        DocumentAttributeAudio,
+        InputPeerUser,
+        InputPeerChat,
+        InputPeerChannel,
+    )
+    TELETHON_AVAILABLE = True
+except ImportError:
+    TelegramClient = None
+    TgButton = None
+    MemorySession = None
+    DocumentAttributeVideo = None
+    DocumentAttributeAudio = None
+    InputPeerUser = None
+    InputPeerChat = None
+    InputPeerChannel = None
+    TELETHON_AVAILABLE = False
+
 # Ensure UTF-8 output on Windows consoles
 if sys.platform == "win32":
     try:
@@ -678,6 +701,214 @@ def get_media_post_keyboard(
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+# Hybrid MTProto (Telethon) uploader state
+MTPROTO_THRESHOLD_MB = 48.0
+_mtproto_client = None
+_mtproto_lock: Optional[asyncio.Lock] = None
+
+
+def get_mtproto_credentials() -> tuple:
+    """Return (api_id: int, api_hash: str) from environment or config."""
+    raw_id = os.getenv("TELEGRAM_API_ID", "").strip() or str(getattr(config, "TELEGRAM_API_ID", "") or "").strip()
+    api_hash = os.getenv("TELEGRAM_API_HASH", "").strip() or str(getattr(config, "TELEGRAM_API_HASH", "") or "").strip()
+    try:
+        api_id = int(raw_id) if raw_id else 0
+    except ValueError:
+        api_id = 0
+    return api_id, api_hash
+
+
+def is_mtproto_enabled() -> bool:
+    """Check if Telethon hybrid MTProto uploader is available and configured."""
+    if not TELETHON_AVAILABLE:
+        return False
+    if os.getenv("DISABLE_MTPROTO_UPLOAD", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    api_id, api_hash = get_mtproto_credentials()
+    return api_id > 0 and bool(api_hash)
+
+
+async def get_mtproto_client():
+    """Lazily initialize and return a connected Telethon bot client (MemorySession)."""
+    global _mtproto_client, _mtproto_lock
+    if not is_mtproto_enabled():
+        return None
+    if _mtproto_lock is None:
+        _mtproto_lock = asyncio.Lock()
+    async with _mtproto_lock:
+        if _mtproto_client is None:
+            api_id, api_hash = get_mtproto_credentials()
+            _mtproto_client = TelegramClient(
+                MemorySession(),
+                api_id,
+                api_hash,
+                connection_retries=5,
+                retry_delay=2,
+            )
+            await _mtproto_client.start(bot_token=config.TELEGRAM_BOT_TOKEN)
+        elif not _mtproto_client.is_connected():
+            await _mtproto_client.connect()
+        return _mtproto_client
+
+
+async def disconnect_mtproto_client() -> None:
+    """Cleanly disconnect the Telethon client on bot shutdown."""
+    global _mtproto_client
+    if _mtproto_client is not None:
+        try:
+            await _mtproto_client.disconnect()
+        except Exception:
+            pass
+        _mtproto_client = None
+
+
+async def resolve_mtproto_entity(client, chat_id: int, chat_username: Optional[str] = None):
+    """Resolve Telegram peer for MTProto bot upload with raw InputPeer fallback."""
+    try:
+        return await client.get_input_entity(chat_id)
+    except Exception:
+        pass
+    if chat_username:
+        try:
+            return await client.get_input_entity(chat_username.lstrip("@"))
+        except Exception:
+            pass
+    if chat_id > 0:
+        return InputPeerUser(chat_id, 0)
+    chat_str = str(chat_id)
+    if chat_str.startswith("-100") and chat_str[4:].isdigit():
+        return InputPeerChannel(int(chat_str[4:]), 0)
+    return InputPeerChat(abs(chat_id))
+
+
+async def mtproto_upload_file(
+    chat_id: int,
+    file_path: Path,
+    caption: str,
+    media_kind: str = "video",
+    thumb_path: Optional[Path] = None,
+    duration: int = 0,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    title: str = "",
+    performer: str = "",
+    vid_session_id: Optional[str] = None,
+    status_msg=None,
+    chat_username: Optional[str] = None,
+) -> bool:
+    """
+    Upload a file up to 2 GB as a single part via Telethon MTProto.
+    Returns True on success, False if MTProto is unavailable or fails.
+    """
+    client = await get_mtproto_client()
+    if client is None:
+        return False
+
+    entity = await resolve_mtproto_entity(client, chat_id, chat_username=chat_username)
+
+    # Probe video metadata if dimensions or duration are missing
+    if media_kind == "video" and (not width or not height or not duration):
+        p_w, p_h, p_dur = downloader.probe_video_metadata(Path(file_path))
+        width = width or p_w or 1280
+        height = height or p_h or 720
+        duration = duration or p_dur
+
+    attributes = []
+    force_document = False
+    supports_streaming = False
+
+    if media_kind == "video":
+        supports_streaming = True
+        attributes.append(
+            DocumentAttributeVideo(
+                duration=int(duration or 0),
+                w=int(width or 1280),
+                h=int(height or 720),
+                supports_streaming=True,
+            )
+        )
+    elif media_kind == "audio":
+        attributes.append(
+            DocumentAttributeAudio(
+                duration=int(duration or 0),
+                title=(title or "Audio")[:64],
+                performer=(performer or "Unknown")[:64],
+            )
+        )
+    else:
+        force_document = True
+
+    buttons = None
+    if vid_session_id and TgButton is not None:
+        buttons = [[TgButton.inline("🎵 استخراج MP3", data=f"dl:aud:{vid_session_id}".encode("utf-8"))]]
+
+    thumb_arg = str(thumb_path) if (thumb_path and Path(thumb_path).exists()) else None
+
+    # Enforce Telegram 1024-char caption ceiling safely
+    safe_caption = caption[:1020] if caption else ""
+    last_edit = {"t": 0.0}
+    file_label = html.escape((title or Path(file_path).name)[:55])
+
+    async def _upload_progress(sent_bytes: int, total_bytes: int):
+        if not status_msg or not total_bytes:
+            return
+        now = time.time()
+        if now - last_edit["t"] < 2.5 and sent_bytes < total_bytes:
+            return
+        last_edit["t"] = now
+        pct = (sent_bytes / total_bytes) * 100.0
+        bar = render_progress_bar(pct, width=10)
+        sent_mb = sent_bytes / (1024 * 1024)
+        tot_mb = total_bytes / (1024 * 1024)
+        try:
+            await status_msg.edit_text(
+                f"🚀 <b>در حال آپلود تک‌پارت (MTProto)...</b>\n\n"
+                f"<code>{html.escape(bar)}</code>\n"
+                f"▫️ <b>فایل:</b> {file_label}\n"
+                f"📦 <b>آپلود:</b> {sent_mb:.1f} MB / {tot_mb:.1f} MB",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
+    send_kwargs: Dict[str, Any] = {
+        "file": str(file_path),
+        "caption": safe_caption,
+        "parse_mode": "html",
+        "thumb": thumb_arg,
+        "attributes": attributes or None,
+        "supports_streaming": supports_streaming,
+        "force_document": force_document,
+        "buttons": buttons,
+        "progress_callback": _upload_progress,
+    }
+
+    try:
+        await client.send_file(entity, **send_kwargs)
+        return True
+    except Exception as e:
+        err_s = str(e).lower()
+        # Fallback if Telethon version rejects expandable blockquote or HTML tags
+        if any(k in err_s for k in ("html", "parse", "entity", "blockquote", "caption")):
+            try:
+                clean_cap = safe_caption.replace("<blockquote expandable>", "<blockquote>")
+                send_kwargs["caption"] = clean_cap
+                await client.send_file(entity, **send_kwargs)
+                return True
+            except Exception:
+                try:
+                    plain_cap = f"🎬 {(title or Path(file_path).name)[:200]}"
+                    send_kwargs["caption"] = plain_cap
+                    send_kwargs["parse_mode"] = None
+                    await client.send_file(entity, **send_kwargs)
+                    return True
+                except Exception as e2:
+                    logger.warning("MTProto plain fallback upload failed: %s", e2)
+                    return False
+        logger.warning("MTProto single-part upload failed (%s); will fall back to Cloud API.", e)
+        return False
+
+
 async def execute_download(
     chat_id: int,
     status_msg,
@@ -688,6 +919,7 @@ async def execute_download(
     resolution: Optional[int] = None,
     owner_id: Optional[int] = None,
     force_document: bool = False,
+    chat_username: Optional[str] = None,
 ) -> None:
     """Perform download with live progress bar, inline cancel button, and 100s YouTube timeout."""
     cur_task = asyncio.current_task()
@@ -958,37 +1190,33 @@ async def execute_download(
                                     read_timeout=300,
                                     write_timeout=300,
                                 )
-                            elif "image_process_failed" in err_str or "failed to send message" in err_str:
-                                logger.warning("send_media_group failed with %s; falling back to individual items...", e)
-                                for idx, fp in enumerate(file_paths[:10]):
-                                    item_caption = caption if idx == 0 else None
-                                    is_last_item = (idx == min(len(file_paths[:10]) - 1, 9))
-                                    with open(fp, "rb") as item_fh:
-                                        try:
-                                            if fp.suffix.lower() in VIDEO_EXTS:
-                                                await context.bot.send_video(
-                                                    chat_id=chat_id,
-                                                    video=item_fh,
-                                                    caption=item_caption,
-                                                    parse_mode=ParseMode.HTML,
-                                                    reply_markup=album_kb if is_last_item else None,
-                                                )
-                                            else:
-                                                await context.bot.send_photo(
-                                                    chat_id=chat_id,
-                                                    photo=item_fh,
-                                                    caption=item_caption,
-                                                    parse_mode=ParseMode.HTML,
-                                                    reply_markup=album_kb if is_last_item else None,
-                                                )
-                                        except Exception:
-                                            item_fh.seek(0)
-                                            await context.bot.send_document(
-                                                chat_id=chat_id,
-                                                document=item_fh,
-                                                caption=item_caption,
-                                                reply_markup=album_kb if is_last_item else None,
-                                            )
+                            elif "image_process_failed" in err_str or "failed to send message" in err_str or "too large" in err_str or "request entity too large" in err_str:
+                                logger.warning("send_media_group failed with %s; retrying album with quoted caption / compact photos...", e)
+                                compact_caption = (
+                                    f"{format_media_caption_title(title, '📸', max_len=600)}\n\n"
+                                    f"▫️ <b>پلتفرم:</b> {html.escape(platform)}\n"
+                                    f"▫️ <b>تعداد:</b> {item_count} فایل"
+                                )
+                                retry_media = []
+                                retry_files = []
+                                try:
+                                    for idx, fp in enumerate(file_paths[:10]):
+                                        fh = open(fp, "rb")
+                                        retry_files.append(fh)
+                                        c_cap = compact_caption if idx == 0 else None
+                                        if fp.suffix.lower() in VIDEO_EXTS:
+                                            retry_media.append(InputMediaVideo(media=fh, caption=c_cap, parse_mode=ParseMode.HTML))
+                                        else:
+                                            retry_media.append(InputMediaPhoto(media=fh, caption=c_cap, parse_mode=ParseMode.HTML))
+                                    await context.bot.send_media_group(
+                                        chat_id=chat_id,
+                                        media=retry_media,
+                                        read_timeout=300,
+                                        write_timeout=300,
+                                    )
+                                finally:
+                                    for rfh in retry_files:
+                                        rfh.close()
                             else:
                                 raise
 
@@ -1026,7 +1254,20 @@ async def execute_download(
                     is_media_file = file_ext in VIDEO_EXTS or file_ext in (".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac")
                     doc_keyboard = get_media_post_keyboard(vid_session_id if (is_video_link or is_media_file) else None)
 
-                    with open(file_path, "rb") as f:
+                    doc_sent_mtproto = False
+                    if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and filesize_mb > MTPROTO_THRESHOLD_MB:
+                        doc_sent_mtproto = await mtproto_upload_file(
+                            chat_id=chat_id,
+                            file_path=Path(file_path),
+                            caption=caption,
+                            media_kind="document",
+                            title=title,
+                            vid_session_id=vid_session_id if (is_video_link or is_media_file) else None,
+                            status_msg=status_msg,
+                            chat_username=chat_username,
+                        )
+                    if not doc_sent_mtproto:
+                      with open(file_path, "rb") as f:
                         try:
                             await context.bot.send_document(
                                 chat_id=chat_id,
@@ -1151,10 +1392,10 @@ async def execute_download(
                             for part_idx, part_path in enumerate(file_paths):
                                 part_size_mb = part_path.stat().st_size / (1024 * 1024)
                                 part_caption = (
-                                    f"{format_media_caption_title(title, '🎬', max_len=700)} (پارت {part_idx + 1}/{total_parts})\n\n"
+                                    f"{format_media_caption_title(title, '🎬', max_len=650)} (پارت {part_idx + 1}/{total_parts})\n\n"
                                     f"▫️ <b>پلتفرم:</b> {html.escape(platform)}{res_line}\n"
                                     f"▫️ <b>حجم پارت:</b> {part_size_mb:.1f} MB (کل: {filesize_mb:.1f} MB)\n\n"
-                                    f"✂️ <i>تقسیم خودکار بدون افت کیفیت</i>"
+                                    f"✂️ <i>تقسیم خودکار زیر ۵۰ مگابایت بدون افت کیفیت</i>"
                                 )
                                 with open(part_path, "rb") as pf:
                                     try:
@@ -1241,7 +1482,25 @@ async def execute_download(
                                 f"▫️ <b>حجم:</b> {filesize_mb:.1f} MB{dur_line}{comp_str}"
                             )
 
-                            with open(file_path, "rb") as f:
+                            vid_sent_mtproto = False
+                            if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and filesize_mb > MTPROTO_THRESHOLD_MB:
+                                vid_sent_mtproto = await mtproto_upload_file(
+                                    chat_id=chat_id,
+                                    file_path=Path(file_path),
+                                    caption=caption,
+                                    media_kind="video",
+                                    thumb_path=Path(thumb_file) if thumb_file else None,
+                                    duration=int(duration or 0),
+                                    width=width,
+                                    height=height,
+                                    title=title,
+                                    vid_session_id=vid_session_id,
+                                    status_msg=status_msg,
+                                    chat_username=chat_username,
+                                )
+
+                            if not vid_sent_mtproto:
+                              with open(file_path, "rb") as f:
                                 try:
                                     await context.bot.send_video(
                                         chat_id=chat_id,
@@ -1485,7 +1744,22 @@ async def execute_download(
                     pass
 
                 try:
-                    with open(file_path, "rb") as f:
+                    aud_sent_mtproto = False
+                    if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and filesize_mb > MTPROTO_THRESHOLD_MB:
+                        aud_sent_mtproto = await mtproto_upload_file(
+                            chat_id=chat_id,
+                            file_path=Path(file_path),
+                            caption=caption,
+                            media_kind="audio",
+                            thumb_path=Path(thumb_file) if thumb_file else None,
+                            duration=int(duration or 0),
+                            title=title,
+                            performer=uploader,
+                            status_msg=status_msg,
+                            chat_username=chat_username,
+                        )
+                    if not aud_sent_mtproto:
+                      with open(file_path, "rb") as f:
                         await context.bot.send_audio(
                             chat_id=chat_id,
                             audio=f,
@@ -1722,6 +1996,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         action="media",
         context=context,
         owner_id=sender_id,
+        chat_username=getattr(message.chat, "username", None) or getattr(update.effective_user, "username", None),
     )
 
 
@@ -1920,6 +2195,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             context=context,
             resolution=res_val,
             owner_id=user_id,
+            chat_username=getattr(update.effective_chat, "username", None) or getattr(user, "username", None),
         )
         return
 
@@ -2154,12 +2430,24 @@ async def server_status_command(update: Update, context: ContextTypes.DEFAULT_TY
     if not await check_user_auth(update, context):
         return
 
-    import local_api_manager
-    status = local_api_manager.get_local_api_status()
-    is_local = bool(config.LOCAL_BOT_API_URL and status.get("is_running"))
+    is_local = False
+    try:
+        import local_api_manager
+        status = local_api_manager.get_local_api_status()
+        is_local = bool(config.LOCAL_BOT_API_URL and status.get("is_running"))
+    except Exception:
+        is_local = bool(config.LOCAL_BOT_API_URL)
 
-    mode_title = "🌐 Local Bot API (تا ۲ گیگابایت)" if is_local else "☁️ Cloud Telegram API (تا ۵۰ مگابایت)"
-    status_icon = "🟢 فعال" if is_local else "🟡 حالت ابری"
+    mtproto_active = (not is_local) and is_mtproto_enabled()
+    if is_local:
+        mode_title = "🌐 Local Bot API (تا ۲ گیگابایت)"
+        status_icon = "🟢 فعال (Local)"
+    elif mtproto_active:
+        mode_title = "⚡ MTProto Hybrid / Telethon (تک‌پارت تا ۲ گیگابایت)"
+        status_icon = "🟢 فعال (MTProto)"
+    else:
+        mode_title = "☁️ Cloud Telegram API (تا ۵۰ مگابایت)"
+        status_icon = "🟡 حالت ابری"
 
     text = (
         f"🚀 <b>وضعیت سرور API:</b> <code>{status_icon}</code>\n"
@@ -2339,6 +2627,11 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     logger.error("Exception while handling an update: %s", context.error, exc_info=context.error)
 
 
+async def post_shutdown(application: Application) -> None:
+    """Cleanly close background MTProto session on bot shutdown."""
+    await disconnect_mtproto_client()
+
+
 async def post_init(application: Application) -> None:
     """Register bot commands in Telegram's native command menu."""
     commands = [
@@ -2395,17 +2688,20 @@ def main():
     if cleaned:
         logger.info("Cleaned up %d stale temporary download directories on startup.", cleaned)
 
-    import local_api_manager
-    if getattr(config, "AUTO_START_LOCAL_BOT_API", True) and config.TELEGRAM_API_ID and config.TELEGRAM_API_HASH:
-        if not local_api_manager.is_server_listening(port=8081):
-            if local_api_manager.start_local_bot_api(config.TELEGRAM_API_ID, config.TELEGRAM_API_HASH, port=8081):
+    try:
+        import local_api_manager
+        if getattr(config, "AUTO_START_LOCAL_BOT_API", True) and config.TELEGRAM_API_ID and config.TELEGRAM_API_HASH:
+            if not local_api_manager.is_server_listening(port=8081):
+                if local_api_manager.start_local_bot_api(config.TELEGRAM_API_ID, config.TELEGRAM_API_HASH, port=8081):
+                    config.LOCAL_BOT_API_URL = "http://127.0.0.1:8081"
+                    config.LOCAL_BOT_API_LOCAL_MODE = True
+                    config.MAX_FILE_SIZE_MB = 2000.0
+            elif not config.LOCAL_BOT_API_URL:
                 config.LOCAL_BOT_API_URL = "http://127.0.0.1:8081"
                 config.LOCAL_BOT_API_LOCAL_MODE = True
                 config.MAX_FILE_SIZE_MB = 2000.0
-        elif not config.LOCAL_BOT_API_URL:
-            config.LOCAL_BOT_API_URL = "http://127.0.0.1:8081"
-            config.LOCAL_BOT_API_LOCAL_MODE = True
-            config.MAX_FILE_SIZE_MB = 2000.0
+    except Exception as e:
+        logger.debug("Local Bot API manager skipped: %s", e)
 
     print("🚀 Initializing Universal Media Downloader Bot...")
     builder = (
@@ -2416,6 +2712,7 @@ def main():
         .connect_timeout(60)
         .pool_timeout(60)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
     )
 
     if config.LOCAL_BOT_API_URL:
@@ -2442,12 +2739,19 @@ def main():
                 builder = builder.local_mode(True)
             print(f"🌐 Local Bot API Server active: {bot_base}")
         else:
-            print(f"⚠️ Warning: LOCAL_BOT_API_URL ({config.LOCAL_BOT_API_URL}) is not running. Falling back to Cloud API.")
+            print(f"⚠️ Warning: LOCAL_BOT_API_URL ({config.LOCAL_BOT_API_URL}) is not running. Falling back to Cloud/MTProto mode.")
             config.LOCAL_BOT_API_URL = ""
             config.LOCAL_BOT_API_LOCAL_MODE = False
-            config.MAX_FILE_SIZE_MB = 50.0
-    else:
-        print(f"☁️ Cloud Telegram API active (Max {config.MAX_FILE_SIZE_MB:.0f} MB).")
+            config.MAX_FILE_SIZE_MB = 2000.0 if is_mtproto_enabled() else 50.0
+
+    if not config.LOCAL_BOT_API_URL:
+        if is_mtproto_enabled():
+            config.MAX_FILE_SIZE_MB = 2000.0
+            if hasattr(config, "get_max_upload_mb"):
+                config.get_max_upload_mb = lambda: 2000.0
+            print("⚡ MTProto Hybrid Uploader active (Telethon — Single-part up to 2000 MB).")
+        else:
+            print(f"☁️ Cloud Telegram API active (Max {config.MAX_FILE_SIZE_MB:.0f} MB).")
 
     app = builder.build()
 
