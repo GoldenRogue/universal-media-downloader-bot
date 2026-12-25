@@ -808,7 +808,7 @@ async def mtproto_upload_file(
 
     # Probe video metadata if dimensions or duration are missing
     if media_kind == "video" and (not width or not height or not duration):
-        p_w, p_h, p_dur = downloader.probe_video_metadata(Path(file_path))
+        p_w, p_h, p_dur = await asyncio.to_thread(downloader.probe_video_metadata, Path(file_path))
         width = width or p_w or 1280
         height = height or p_h or 720
         duration = duration or p_dur
@@ -2707,6 +2707,7 @@ def main():
     builder = (
         Application.builder()
         .token(config.TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(True)
         .read_timeout(1800)
         .write_timeout(1800)
         .connect_timeout(60)
