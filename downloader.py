@@ -335,9 +335,10 @@ def parse_profile_input(text: str) -> Optional[Tuple[str, str, str]]:
 
             # TikTok
             if any(host == d or host.endswith("." + d) for d in ("tiktok.com",)):
-                m = re.search(r"/@([a-zA-Z0-9._]{2,24})", parsed.path)
-                if m and not any(kw in parsed.path for kw in ("/video/", "/v/")):
-                    return ("TikTok", m.group(1), f"https://www.tiktok.com/@{m.group(1)}")
+                if len(parts) == 1 and parts[0].startswith("@"):
+                    u_cand = parts[0][1:]
+                    if re.match(r"^[a-zA-Z0-9._]{2,24}$", u_cand):
+                        return ("TikTok", u_cand, f"https://www.tiktok.com/@{u_cand}")
 
             # Twitter / X
             if host in ("twitter.com", "x.com", "mobile.twitter.com"):
@@ -539,6 +540,8 @@ def detect_link_type(url: str) -> str:
     if any(host == d or host.endswith("." + d) for d in ("youtube.com", "youtu.be", "v.redd.it", "vimeo.com", "dailymotion.com", "twitch.tv", "rumble.com", "bilibili.com")):
         return "video"
     if any(host == d or host.endswith("." + d) for d in TIKTOK_DOMAINS):
+        if "/photo/" in clean_url or "/photos/" in clean_url:
+            return "image"
         return "video"
     if any(host == d or host.endswith("." + d) for d in ("instagram.com", "instagr.am")) and any(k in clean_url for k in ("/reel/", "/reels/", "/tv/")):
         return "video"
