@@ -8,7 +8,7 @@ import asyncio
 import logging
 import threading
 from urllib.parse import urlparse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from telegram import (
@@ -17,6 +17,7 @@ from telegram import (
     InputMediaVideo,
     InputMediaAudio,
     ReplyParameters,
+    LinkPreviewOptions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
@@ -195,6 +196,135 @@ def format_bot_signature(context: ContextTypes.DEFAULT_TYPE) -> str:
     if uname:
         return f"{ui_icon('bot')} @{html.escape(uname)}"
     return f"{ui_icon('bot')} <b>Media Downloader</b>"
+
+
+# ====================================================================
+# Self-Hosted OpenGraph Preview Card Engine (for Altare HTTPS / Render)
+# Renders Quote-Tweets & Reply-Tweets with media inside a SINGLE
+# Telegram message via LinkPreviewOptions(prefer_large_media=True).
+# ====================================================================
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+PREVIEW_CARDS_DIR = Path(__file__).resolve().parent / "data" / "preview_cards"
+PREVIEW_CARDS_DIR.mkdir(parents=True, exist_ok=True)
+preview_cards_store: Dict[str, Dict[str, Any]] = {}
+
+
+def _prune_preview_cards(max_items: int = 200, max_age_sec: int = 172800) -> None:
+    """Keep preview card memory and disk usage bounded."""
+    now = time.time()
+    stale = [cid for cid, meta in preview_cards_store.items() if now - meta.get("created", 0) > max_age_sec]
+    for cid in stale:
+        meta = preview_cards_store.pop(cid, None)
+        if meta and meta.get("image_path"):
+            try:
+                Path(meta["image_path"]).unlink(missing_ok=True)
+            except Exception:
+                pass
+    if len(preview_cards_store) > max_items:
+        ordered = sorted(preview_cards_store.items(), key=lambda kv: kv[1].get("created", 0))
+        for cid, meta in ordered[: len(preview_cards_store) - max_items]:
+            preview_cards_store.pop(cid, None)
+            if meta.get("image_path"):
+                try:
+                    Path(meta["image_path"]).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+
+def _build_card_collage(photo_paths: List[Path], dest_path: Path) -> tuple:
+    """
+    Save a single photo or stitch 2-4 photos into a crisp grid collage for OpenGraph cards.
+    Returns (width, height) or (0, 0) on failure.
+    """
+    valid = [Path(p) for p in photo_paths if p and Path(p).exists()]
+    if not valid:
+        return (0, 0)
+
+    try:
+        from PIL import Image
+    except ImportError:
+        import shutil as _sh
+        _sh.copy2(valid[0], dest_path)
+        return (1200, 900)
+
+    try:
+        if len(valid) == 1:
+            with Image.open(valid[0]) as im:
+                if im.mode != "RGB":
+                    im = im.convert("RGB")
+                im.thumbnail((1600, 1600), getattr(Image, "Resampling", Image).LANCZOS)
+                im.save(dest_path, "JPEG", quality=90, optimize=True)
+                return im.size
+
+        # 2 to 4 photos: clean 2-column grid with 6px dark divider (like native X/Twitter)
+        imgs = []
+        for vp in valid[:4]:
+            im = Image.open(vp)
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            imgs.append(im)
+
+        gap = 6
+        if len(imgs) == 2:
+            cell_w, cell_h = 640, 720
+            canvas = Image.new("RGB", (cell_w * 2 + gap, cell_h), (18, 18, 22))
+            coords = [(0, 0), (cell_w + gap, 0)]
+        else:
+            cell_w, cell_h = 640, 480
+            canvas = Image.new("RGB", (cell_w * 2 + gap, cell_h * 2 + gap), (18, 18, 22))
+            coords = [(0, 0), (cell_w + gap, 0), (0, cell_h + gap), (cell_w + gap, cell_h + gap)]
+
+        for im, (cx, cy) in zip(imgs, coords):
+            iw, ih = im.size
+            scale = max(cell_w / iw, cell_h / ih)
+            nw, nh = int(round(iw * scale)), int(round(ih * scale))
+            resized = im.resize((nw, nh), getattr(Image, "Resampling", Image).LANCZOS)
+            left = (nw - cell_w) // 2
+            top = (nh - cell_h) // 2
+            cropped = resized.crop((left, top, left + cell_w, top + cell_h))
+            canvas.paste(cropped, (cx, cy))
+            im.close()
+
+        canvas.save(dest_path, "JPEG", quality=90, optimize=True)
+        return canvas.size
+    except Exception as e:
+        logger.debug("Card collage build failed: %s", e)
+        try:
+            import shutil as _sh
+            _sh.copy2(valid[0], dest_path)
+            return (1200, 900)
+        except Exception:
+            return (0, 0)
+
+
+def create_twitter_preview_card(
+    site_name: str,
+    title: str,
+    description: str,
+    photo_paths: List[Path],
+    source_url: str = "",
+) -> Optional[str]:
+    """Create a hosted OpenGraph preview card and return its public HTTPS URL (or None if PUBLIC_BASE_URL unset)."""
+    if not PUBLIC_BASE_URL:
+        return None
+    card_id = uuid.uuid4().hex[:12]
+    img_dest = PREVIEW_CARDS_DIR / f"{card_id}.jpg"
+    w, h = _build_card_collage(photo_paths, img_dest)
+    if not img_dest.exists() or img_dest.stat().st_size < 100:
+        return None
+
+    preview_cards_store[card_id] = {
+        "site_name": (site_name or "X (Twitter)")[:120],
+        "title": (title or "")[:200],
+        "description": (description or "")[:350],
+        "image_path": str(img_dest),
+        "width": w,
+        "height": h,
+        "source_url": source_url or "https://x.com",
+        "created": time.time(),
+    }
+    _prune_preview_cards()
+    return f"{PUBLIC_BASE_URL}/card/{card_id}"
 
 
 def is_bot_admin(user) -> bool:
@@ -1817,40 +1947,111 @@ async def execute_download(
                     )
                     tw_kb = _build_tw_keyboard(has_any_vid)
 
-                    # Layout 1: Reply-Tweet (Parent on Top -> Arrow -> Reply as Quote + Media, bot signature strictly at bottom!)
+                    def _build_og_bot_kb(existing_kb: Optional[InlineKeyboardMarkup]) -> Optional[InlineKeyboardMarkup]:
+                        rows = list(existing_kb.inline_keyboard) if existing_kb else []
+                        b_uname = getattr(context.bot, "username", None) if context and context.bot else None
+                        if b_uname:
+                            rows.append([InlineKeyboardButton(f"✈️ @{b_uname}", url=f"https://t.me/{b_uname}")])
+                        return InlineKeyboardMarkup(rows) if rows else None
+
+                    async def _send_og_card_message(
+                        msg_html: str,
+                        card_site: str,
+                        card_text: str,
+                        card_photos: List[Path],
+                        src_url: str,
+                        kb: Optional[InlineKeyboardMarkup] = None,
+                    ) -> bool:
+                        """Send a SINGLE unified Telegram message with a large rich OpenGraph card below the text."""
+                        if not PUBLIC_BASE_URL or not card_photos:
+                            return False
+                        clean_ct = (card_text or "").strip()
+                        og_title = clean_ct[:180] if clean_ct else card_site
+                        og_desc = clean_ct[180:480] if len(clean_ct) > 180 else ""
+                        card_url = await asyncio.to_thread(
+                            create_twitter_preview_card,
+                            card_site,
+                            og_title,
+                            og_desc,
+                            card_photos,
+                            src_url,
+                        )
+                        if not card_url:
+                            return False
+                        lp_opts = LinkPreviewOptions(
+                            is_disabled=False,
+                            url=card_url,
+                            prefer_large_media=True,
+                            show_above_text=False,
+                        )
+                        final_kb = _build_og_bot_kb(kb)
+                        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+                        try:
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=msg_html[:4090],
+                                parse_mode=ParseMode.HTML,
+                                link_preview_options=lp_opts,
+                                reply_markup=final_kb,
+                            )
+                            return True
+                        except Exception as og_e:
+                            if "custom_emoji" in str(og_e).lower() or "parse" in str(og_e).lower():
+                                await context.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=strip_tg_emojis(msg_html)[:4090],
+                                    parse_mode=ParseMode.HTML,
+                                    link_preview_options=lp_opts,
+                                    reply_markup=final_kb,
+                                )
+                                return True
+                            logger.warning("OpenGraph card send failed (%s); falling back to native media.", og_e)
+                            return False
+
+                    # Layout 1: Reply-Tweet (Parent on Top -> Arrow -> Reply as Quote + Media)
                     if parent_info:
                         p_header = _tw_author_line(parent_info["author_name"], parent_info["author_handle"], "user")
                         p_body = html.escape(parent_info["text"][:450]) if parent_info.get("text") else ""
                         p_media = parent_info.get("media") or []
                         arrow_sep = f"   {ui_icon('arrow')}"
                         reply_quote = _tw_quote_block(tweet_text, author_name, author_handle)
+                        main_photos_only = [Path(m["file"]) for m in main_media if m.get("type") == "photo"]
 
-                        if main_media:
-                            # Send Parent tweet on top (text or media with caption above), then Reply media + Quote + bot_sig at bottom
-                            top_cap = f"{p_header}\n\n{p_body}" if p_body else p_header
-                            await _send_tw_unit(top_cap, p_media, caption_above=True)
-                            bot_cap = f"{arrow_sep}\n{reply_quote}\n\n{bot_sig}"
-                            await _send_tw_unit(bot_cap, main_media, caption_above=False, kb=tw_kb)
-                        elif p_media:
-                            # Parent has media, reply is text-only: media on top, parent text -> arrow -> quoted reply -> bot_sig below
-                            parts_txt = [p_header]
+                        sent_unified = False
+                        if PUBLIC_BASE_URL and not p_media and main_media and len(main_photos_only) == len(main_media) and len(main_photos_only) <= 4:
+                            r_site = f"👤 {author_name} (@{author_handle})" if author_handle else f"👤 {author_name}"
+                            msg_parts = [p_header]
                             if p_body:
-                                parts_txt.append(p_body)
-                            parts_txt.append(arrow_sep)
-                            parts_txt.append(reply_quote)
-                            parts_txt.append(bot_sig)
-                            await _send_tw_unit("\n\n".join(parts_txt), p_media, caption_above=False, kb=tw_kb)
-                        else:
-                            # Pure text reply thread
-                            parts_txt = [p_header]
-                            if p_body:
-                                parts_txt.append(p_body)
-                            parts_txt.append(arrow_sep)
-                            parts_txt.append(reply_quote)
-                            parts_txt.append(bot_sig)
-                            await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
+                                msg_parts.append(p_body)
+                            msg_parts.append(arrow_sep)
+                            sent_unified = await _send_og_card_message(
+                                "\n\n".join(msg_parts), r_site, tweet_text, main_photos_only, tweet_url, kb=tw_kb
+                            )
 
-                    # Layout 2: Quote-Tweet (Quoting tweet on Top, Quoted media + Quote box + bot_sig strictly at bottom!)
+                        if not sent_unified:
+                            if main_media:
+                                top_cap = f"{p_header}\n\n{p_body}" if p_body else p_header
+                                await _send_tw_unit(top_cap, p_media, caption_above=True)
+                                bot_cap = f"{arrow_sep}\n{reply_quote}\n\n{bot_sig}"
+                                await _send_tw_unit(bot_cap, main_media, caption_above=False, kb=tw_kb)
+                            elif p_media:
+                                parts_txt = [p_header]
+                                if p_body:
+                                    parts_txt.append(p_body)
+                                parts_txt.append(arrow_sep)
+                                parts_txt.append(reply_quote)
+                                parts_txt.append(bot_sig)
+                                await _send_tw_unit("\n\n".join(parts_txt), p_media, caption_above=False, kb=tw_kb)
+                            else:
+                                parts_txt = [p_header]
+                                if p_body:
+                                    parts_txt.append(p_body)
+                                parts_txt.append(arrow_sep)
+                                parts_txt.append(reply_quote)
+                                parts_txt.append(bot_sig)
+                                await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
+
+                    # Layout 2: Quote-Tweet (Quoting tweet on Top, Quoted media + Quote card cleanly below!)
                     elif quote_info:
                         q_media = quote_info.get("media") or []
                         top_header = _tw_author_line(author_name, author_handle, "user")
@@ -1860,31 +2061,45 @@ async def execute_download(
                             quote_info.get("author_name", "X User"),
                             quote_info.get("author_handle", ""),
                         )
+                        q_photos_only = [Path(m["file"]) for m in q_media if m.get("type") == "photo"]
 
-                        if q_media:
-                            # Seamless 2-part card:
-                            # Part 1 (Top): Quoting tweet author + text (+ its own media if present)
-                            cap_top = f"{top_header}\n\n{top_body}" if top_body else top_header
-                            await _send_tw_unit(cap_top, main_media, caption_above=True)
-                            # Part 2 (Bottom): Quoted tweet's media on top, quoted text blockquote + bot_sig cleanly below!
-                            cap_bot = f"{quoted_block}\n\n{bot_sig}"
-                            await _send_tw_unit(cap_bot, q_media, caption_above=False, kb=tw_kb)
-                        elif main_media:
-                            # Quoting tweet has media, quoted tweet is text-only: media on top, text + quote + bot_sig below
-                            parts_txt = [top_header]
+                        sent_unified = False
+                        if PUBLIC_BASE_URL and not main_media and q_media and len(q_photos_only) == len(q_media) and len(q_photos_only) <= 4:
+                            q_name_s = quote_info.get("author_name", "X User")
+                            q_hand_s = quote_info.get("author_handle", "")
+                            q_site = f"👤 {q_name_s} (@{q_hand_s})" if q_hand_s else f"👤 {q_name_s}"
+                            msg_parts = [top_header]
                             if top_body:
-                                parts_txt.append(top_body)
-                            parts_txt.append(quoted_block)
-                            parts_txt.append(bot_sig)
-                            await _send_tw_unit("\n\n".join(parts_txt), main_media, caption_above=False, kb=tw_kb)
-                        else:
-                            # Text-only Quote-Tweet
-                            parts_txt = [top_header]
-                            if top_body:
-                                parts_txt.append(top_body)
-                            parts_txt.append(quoted_block)
-                            parts_txt.append(bot_sig)
-                            await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
+                                msg_parts.append(top_body)
+                            sent_unified = await _send_og_card_message(
+                                "\n\n".join(msg_parts),
+                                q_site,
+                                quote_info.get("text", ""),
+                                q_photos_only,
+                                quote_info.get("url") or tweet_url,
+                                kb=tw_kb,
+                            )
+
+                        if not sent_unified:
+                            if q_media:
+                                cap_top = f"{top_header}\n\n{top_body}" if top_body else top_header
+                                await _send_tw_unit(cap_top, main_media, caption_above=True)
+                                cap_bot = f"{quoted_block}\n\n{bot_sig}"
+                                await _send_tw_unit(cap_bot, q_media, caption_above=False, kb=tw_kb)
+                            elif main_media:
+                                parts_txt = [top_header]
+                                if top_body:
+                                    parts_txt.append(top_body)
+                                parts_txt.append(quoted_block)
+                                parts_txt.append(bot_sig)
+                                await _send_tw_unit("\n\n".join(parts_txt), main_media, caption_above=False, kb=tw_kb)
+                            else:
+                                parts_txt = [top_header]
+                                if top_body:
+                                    parts_txt.append(top_body)
+                                parts_txt.append(quoted_block)
+                                parts_txt.append(bot_sig)
+                                await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
 
                     # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — bot_sig always at the bottom!)
                     else:
@@ -4433,28 +4648,131 @@ async def post_init(application: Application) -> None:
 
 
 class HealthHandler(BaseHTTPRequestHandler):
-    """Simple HTTP handler to satisfy cloud health checks and enable keep-alive pings."""
+    """
+    Threaded HTTP handler serving:
+    - / and /health: cloud health checks & keep-alive pings
+    - /card/<id>: OpenGraph HTML cards for unified Telegram Quote/Reply Link Previews
+    - /img/<id>.jpg: crisp JPEG images & multi-photo collages for OpenGraph cards
+    """
+
+    def do_HEAD(self):
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path.startswith("/img/") and path.endswith(".jpg"):
+            cid = path[5:-4]
+            img_p = PREVIEW_CARDS_DIR / f"{cid}.jpg"
+            if cid.isalnum() and img_p.exists():
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(img_p.stat().st_size))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8" if path.startswith("/card/") else "text/plain; charset=utf-8")
+        self.end_headers()
 
     def do_GET(self):
+        path = urlparse(self.path).path.rstrip("/") or "/"
+
+        # 1. Serve OpenGraph HTML preview card
+        if path.startswith("/card/"):
+            cid = path[6:].strip("/")
+            meta = preview_cards_store.get(cid)
+            if not meta:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Card expired or not found")
+                return
+
+            site_esc = html.escape(meta.get("site_name", "X (Twitter)"), quote=True)
+            title_esc = html.escape(meta.get("title", ""), quote=True)
+            desc_esc = html.escape(meta.get("description", ""), quote=True)
+            src_esc = html.escape(meta.get("source_url", "https://x.com"), quote=True)
+            img_url = f"{PUBLIC_BASE_URL}/img/{cid}.jpg" if PUBLIC_BASE_URL else f"/img/{cid}.jpg"
+            w = int(meta.get("width") or 0)
+            h = int(meta.get("height") or 0)
+            dim_tags = ""
+            if w > 0 and h > 0:
+                dim_tags = (
+                    f'<meta property="og:image:width" content="{w}">\n'
+                    f'<meta property="og:image:height" content="{h}">\n'
+                )
+
+            page_html = (
+                "<!doctype html><html><head><meta charset=\"utf-8\">"
+                f"<title>{title_esc or site_esc}</title>"
+                f'<meta property="og:type" content="article">'
+                f'<meta property="og:site_name" content="{site_esc}">'
+                f'<meta property="og:title" content="{title_esc}">'
+                + (f'<meta property="og:description" content="{desc_esc}">' if desc_esc else "")
+                + f'<meta property="og:image" content="{html.escape(img_url, quote=True)}">'
+                + dim_tags
+                + '<meta name="twitter:card" content="summary_large_image">'
+                + f'<meta name="twitter:title" content="{title_esc}">'
+                + (f'<meta name="twitter:description" content="{desc_esc}">' if desc_esc else "")
+                + f'<meta name="twitter:image" content="{html.escape(img_url, quote=True)}">'
+                + f'<meta http-equiv="refresh" content="0;url={src_esc}">'
+                + f'</head><body><a href="{src_esc}">Open on X</a></body></html>'
+            ).encode("utf-8")
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page_html)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(page_html)
+            return
+
+        # 2. Serve OpenGraph JPEG image
+        if path.startswith("/img/") and path.endswith(".jpg"):
+            cid = path[5:-4]
+            img_p = PREVIEW_CARDS_DIR / f"{cid}.jpg"
+            if cid.isalnum() and img_p.exists():
+                data = img_p.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        # 3. Default health check
+        body = b"OK - Universal Media Downloader Bot is running!\n"
         self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(b"OK - Universal Media Downloader Bot is running!\n")
+        self.wfile.write(body)
 
     def log_message(self, format, *args):
         pass
 
 
 def start_health_server():
-    """Start lightweight HTTP server in a daemon thread for cloud hosting (e.g. Render)."""
-    port = int(os.environ.get("PORT", "8080"))
+    """Start threaded HTTP server for cloud health checks & OpenGraph preview cards (Altare/Render)."""
+    raw_port = os.environ.get("PORT") or os.environ.get("SERVER_PORT") or "8080"
     try:
-        server = HTTPServer(("0.0.0.0", port), HealthHandler)
+        port = int(str(raw_port).strip())
+    except ValueError:
+        port = 8080
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        logger.info("Health check server active on port %d", port)
+        if PUBLIC_BASE_URL:
+            logger.info("HTTP & OpenGraph Preview server active on port %d (%s)", port, PUBLIC_BASE_URL)
+        else:
+            logger.info("Health check server active on port %d", port)
     except Exception as e:
-        logger.warning("Could not start health check server on port %d: %s", port, e)
+        logger.warning("Could not start HTTP server on port %d: %s", port, e)
 
 
 def main():
