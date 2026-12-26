@@ -1817,7 +1817,7 @@ async def execute_download(
                     )
                     tw_kb = _build_tw_keyboard(has_any_vid)
 
-                    # Layout 1: Reply-Tweet (Parent on Top -> Arrow -> Reply as Quote below!)
+                    # Layout 1: Reply-Tweet (Parent on Top -> Arrow -> Reply as Quote + Media, bot signature strictly at bottom!)
                     if parent_info:
                         p_header = _tw_author_line(parent_info["author_name"], parent_info["author_handle"], "user")
                         p_body = html.escape(parent_info["text"][:450]) if parent_info.get("text") else ""
@@ -1825,25 +1825,32 @@ async def execute_download(
                         arrow_sep = f"   {ui_icon('arrow')}"
                         reply_quote = _tw_quote_block(tweet_text, author_name, author_handle)
 
-                        if p_media and main_media:
-                            # Both parent and reply have media: send Parent unit first, then Reply Quote unit right beneath it
+                        if main_media:
+                            # Send Parent tweet on top (text or media with caption above), then Reply media + Quote + bot_sig at bottom
                             top_cap = f"{p_header}\n\n{p_body}" if p_body else p_header
-                            p_msg_id = await _send_tw_unit(top_cap, p_media, caption_above=True)
+                            await _send_tw_unit(top_cap, p_media, caption_above=True)
                             bot_cap = f"{arrow_sep}\n{reply_quote}\n\n{bot_sig}"
-                            await _send_tw_unit(bot_cap, main_media, caption_above=True, reply_to_id=p_msg_id, kb=tw_kb)
-                        else:
-                            # Single unified post: Parent -> Arrow -> Quoted Reply + Media
+                            await _send_tw_unit(bot_cap, main_media, caption_above=False, kb=tw_kb)
+                        elif p_media:
+                            # Parent has media, reply is text-only: media on top, parent text -> arrow -> quoted reply -> bot_sig below
                             parts_txt = [p_header]
                             if p_body:
                                 parts_txt.append(p_body)
                             parts_txt.append(arrow_sep)
                             parts_txt.append(reply_quote)
                             parts_txt.append(bot_sig)
-                            full_cap = "\n\n".join(parts_txt)
-                            combined_media = main_media or p_media
-                            await _send_tw_unit(full_cap, combined_media, caption_above=True, kb=tw_kb)
+                            await _send_tw_unit("\n\n".join(parts_txt), p_media, caption_above=False, kb=tw_kb)
+                        else:
+                            # Pure text reply thread
+                            parts_txt = [p_header]
+                            if p_body:
+                                parts_txt.append(p_body)
+                            parts_txt.append(arrow_sep)
+                            parts_txt.append(reply_quote)
+                            parts_txt.append(bot_sig)
+                            await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
 
-                    # Layout 2: Quote-Tweet (Quoting tweet on Top + Original Quoted Tweet as Quote below!)
+                    # Layout 2: Quote-Tweet (Quoting tweet on Top, Quoted media + Quote box + bot_sig strictly at bottom!)
                     elif quote_info:
                         q_media = quote_info.get("media") or []
                         top_header = _tw_author_line(author_name, author_handle, "user")
@@ -1854,29 +1861,37 @@ async def execute_download(
                             quote_info.get("author_handle", ""),
                         )
 
-                        if main_media and q_media:
-                            # Both quoting tweet and quoted tweet have media (like screenshot 5: Saruman above, Joker in quote below!)
+                        if q_media:
+                            # Seamless 2-part card:
+                            # Part 1 (Top): Quoting tweet author + text (+ its own media if present)
                             cap_top = f"{top_header}\n\n{top_body}" if top_body else top_header
-                            m1_id = await _send_tw_unit(cap_top, main_media, caption_above=True)
+                            await _send_tw_unit(cap_top, main_media, caption_above=True)
+                            # Part 2 (Bottom): Quoted tweet's media on top, quoted text blockquote + bot_sig cleanly below!
                             cap_bot = f"{quoted_block}\n\n{bot_sig}"
-                            await _send_tw_unit(cap_bot, q_media, caption_above=True, reply_to_id=m1_id, kb=tw_kb)
-                        else:
-                            # Single unified Quote-Tweet card (like screenshots 2, 3, 4!)
+                            await _send_tw_unit(cap_bot, q_media, caption_above=False, kb=tw_kb)
+                        elif main_media:
+                            # Quoting tweet has media, quoted tweet is text-only: media on top, text + quote + bot_sig below
                             parts_txt = [top_header]
                             if top_body:
                                 parts_txt.append(top_body)
                             parts_txt.append(quoted_block)
                             parts_txt.append(bot_sig)
-                            full_cap = "\n\n".join(parts_txt)
-                            combined_media = main_media or q_media
-                            await _send_tw_unit(full_cap, combined_media, caption_above=True, kb=tw_kb)
+                            await _send_tw_unit("\n\n".join(parts_txt), main_media, caption_above=False, kb=tw_kb)
+                        else:
+                            # Text-only Quote-Tweet
+                            parts_txt = [top_header]
+                            if top_body:
+                                parts_txt.append(top_body)
+                            parts_txt.append(quoted_block)
+                            parts_txt.append(bot_sig)
+                            await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
 
-                    # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — like screenshot 1!)
+                    # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — bot_sig always at the bottom!)
                     else:
-                        if len(main_media) == 1 and main_media[0].get("type") in ("video", "gif"):
-                            # Screenshot 1 style: Video on top, text + 𝕏 Author + ✈️ @BotUsername below
-                            body_esc = html.escape(tweet_text[:650]) if tweet_text else ""
-                            auth_line = _tw_author_line(author_name, author_handle, "x")
+                        if main_media:
+                            icon_k = "x" if (len(main_media) == 1 and main_media[0].get("type") in ("video", "gif")) else "user"
+                            body_esc = html.escape(tweet_text[:700]) if tweet_text else ""
+                            auth_line = _tw_author_line(author_name, author_handle, icon_k)
                             cap_parts = [p for p in (body_esc, auth_line, bot_sig) if p]
                             full_cap = "\n\n".join(cap_parts)
                             await _send_tw_unit(full_cap, main_media, caption_above=False, kb=tw_kb)
@@ -1888,7 +1903,7 @@ async def execute_download(
                                 cap_parts.append(body_esc)
                             cap_parts.append(bot_sig)
                             full_cap = "\n\n".join(cap_parts)
-                            await _send_tw_unit(full_cap, main_media, caption_above=bool(main_media), kb=tw_kb)
+                            await _send_tw_unit(full_cap, [], caption_above=False, kb=tw_kb)
 
                     analytics.track_download(chat_id, "X (Twitter)", "video" if has_any_vid else ("photo" if main_media else "article"))
 
