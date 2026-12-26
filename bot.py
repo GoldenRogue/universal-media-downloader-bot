@@ -2149,44 +2149,64 @@ async def execute_download(
                             logger.warning("OpenGraph video card send failed (%s); falling back to native video.", og_e)
                             return False
 
-                    def _merge_unique_media(first_list: List[Dict[str, Any]], second_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-                        """Merge two media lists into one deduplicated list so Reply/Quote tweets ALWAYS send in a SINGLE message."""
-                        seen_keys = set()
-                        merged = []
-                        for itm in (first_list or []) + (second_list or []):
-                            fp = itm.get("file")
-                            fsize = Path(fp).stat().st_size if (fp and Path(fp).exists()) else 0
-                            key = (
-                                itm.get("direct_url")
-                                or itm.get("thumbnail")
-                                or (f"{itm.get('type')}:{fsize}" if fsize else str(fp))
-                            )
-                            if key in seen_keys:
-                                continue
-                            seen_keys.add(key)
-                            merged.append(itm)
-                        return merged
+                    def _tw_media_key(itm: Dict[str, Any]) -> str:
+                        fp = itm.get("file")
+                        fsize = Path(fp).stat().st_size if (fp and Path(fp).exists()) else 0
+                        return str(
+                            itm.get("direct_url")
+                            or itm.get("thumbnail")
+                            or (f"{itm.get('type')}:{fsize}" if fsize else str(fp))
+                        )
 
-                    # Layout 1: Reply-Tweet (ALWAYS 1 single native media message with caption_above=True)
+                    def _dedupe_media_pair(primary: List[Dict[str, Any]], secondary: List[Dict[str, Any]]):
+                        """Remove any duplicate media items copied between main and quoted/parent tweets."""
+                        sec_keys = {_tw_media_key(x) for x in (secondary or [])}
+                        clean_primary = [x for x in (primary or []) if _tw_media_key(x) not in sec_keys]
+                        return clean_primary, list(secondary or [])
+
+                    # Layout 1: Reply-Tweet
+                    # - If ONLY one tweet has media -> 1 single message.
+                    # - If BOTH tweets have distinct media -> 2 reply-linked messages so each media stays with its own tweet.
                     if parent_info:
                         p_header = _tw_author_line(parent_info["author_name"], parent_info["author_handle"], "user")
                         p_body = html.escape(parent_info["text"][:300]) if parent_info.get("text") else ""
-                        p_media = parent_info.get("media") or []
+                        p_media_raw = parent_info.get("media") or []
+                        clean_main_media, clean_p_media = _dedupe_media_pair(main_media, p_media_raw)
                         arrow_sep = f"   {ui_icon('arrow')}"
                         reply_quote = _tw_quote_block(tweet_text, author_name, author_handle, max_len=340)
 
-                        combined_media = _merge_unique_media(p_media, main_media)
-                        parts_txt = [p_header]
-                        if p_body:
-                            parts_txt.append(p_body)
-                        parts_txt.append(arrow_sep)
-                        parts_txt.append(reply_quote)
-                        parts_txt.append(bot_sig)
-                        await _send_tw_unit("\n\n".join(parts_txt), combined_media, caption_above=True, kb=tw_kb)
+                        if clean_p_media and clean_main_media:
+                            p_cap = f"{p_header}\n\n{p_body}" if p_body else p_header
+                            p_msg_id = await _send_tw_unit(p_cap, clean_p_media, caption_above=True)
+                            r_header = _tw_author_line(author_name, author_handle, "user")
+                            r_body = html.escape(tweet_text[:500]) if tweet_text else ""
+                            r_parts = [r_header]
+                            if r_body:
+                                r_parts.append(r_body)
+                            r_parts.append(bot_sig)
+                            await _send_tw_unit(
+                                "\n\n".join(r_parts),
+                                clean_main_media,
+                                caption_above=True,
+                                reply_to_id=p_msg_id,
+                                kb=tw_kb,
+                            )
+                        else:
+                            single_media = clean_main_media or clean_p_media
+                            parts_txt = [p_header]
+                            if p_body:
+                                parts_txt.append(p_body)
+                            parts_txt.append(arrow_sep)
+                            parts_txt.append(reply_quote)
+                            parts_txt.append(bot_sig)
+                            await _send_tw_unit("\n\n".join(parts_txt), single_media, caption_above=True, kb=tw_kb)
 
-                    # Layout 2: Quote-Tweet (ALWAYS 1 single native media message with caption_above=True)
+                    # Layout 2: Quote-Tweet
+                    # - If ONLY one tweet has media -> 1 single message.
+                    # - If BOTH tweets have distinct media -> 2 reply-linked messages (Quoted tweet + its media, then Quoting tweet replied to it + its media).
                     elif quote_info:
-                        q_media = quote_info.get("media") or []
+                        q_media_raw = quote_info.get("media") or []
+                        clean_main_media, clean_q_media = _dedupe_media_pair(main_media, q_media_raw)
                         top_header = _tw_author_line(author_name, author_handle, "user")
                         top_body = html.escape(tweet_text[:300]) if tweet_text else ""
                         quoted_block = _tw_quote_block(
@@ -2196,13 +2216,27 @@ async def execute_download(
                             max_len=340,
                         )
 
-                        combined_media = _merge_unique_media(main_media, q_media)
-                        parts_txt = [top_header]
-                        if top_body:
-                            parts_txt.append(top_body)
-                        parts_txt.append(quoted_block)
-                        parts_txt.append(bot_sig)
-                        await _send_tw_unit("\n\n".join(parts_txt), combined_media, caption_above=True, kb=tw_kb)
+                        if clean_main_media and clean_q_media:
+                            q_msg_id = await _send_tw_unit(quoted_block, clean_q_media, caption_above=True)
+                            m_parts = [top_header]
+                            if top_body:
+                                m_parts.append(top_body)
+                            m_parts.append(bot_sig)
+                            await _send_tw_unit(
+                                "\n\n".join(m_parts),
+                                clean_main_media,
+                                caption_above=True,
+                                reply_to_id=q_msg_id,
+                                kb=tw_kb,
+                            )
+                        else:
+                            single_media = clean_q_media or clean_main_media
+                            parts_txt = [top_header]
+                            if top_body:
+                                parts_txt.append(top_body)
+                            parts_txt.append(quoted_block)
+                            parts_txt.append(bot_sig)
+                            await _send_tw_unit("\n\n".join(parts_txt), single_media, caption_above=True, kb=tw_kb)
 
                     # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — bot_sig always at the bottom!)
                     else:
