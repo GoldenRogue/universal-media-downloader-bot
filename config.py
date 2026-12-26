@@ -22,7 +22,7 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent
 
 # Application Version
-BOT_VERSION = "3.0.0"
+BOT_VERSION = "3.2.0"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()

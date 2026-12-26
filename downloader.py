@@ -34,6 +34,13 @@ except ImportError:
     BeautifulSoup = None
 
 try:
+    from mutagen.id3 import ID3, TIT2, TPE1, TPE2, TALB, TDRC, TYER, COMM, APIC, ID3NoHeaderError
+    MUTAGEN_AVAILABLE = True
+except ImportError:
+    ID3 = TIT2 = TPE1 = TPE2 = TALB = TDRC = TYER = COMM = APIC = ID3NoHeaderError = None
+    MUTAGEN_AVAILABLE = False
+
+try:
     import imageio_ffmpeg
     FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
 except Exception:
@@ -95,6 +102,11 @@ PLATFORM_DOMAINS = {
     "facebook.com": "Facebook",
     "fb.watch": "Facebook",
     "fb.com": "Facebook",
+    "spotify.com": "Spotify",
+    "spotify.link": "Spotify",
+    "spoti.fi": "Spotify",
+    "soundcloud.com": "SoundCloud",
+    "snd.sc": "SoundCloud",
     "diskwala.com": "DiskWala",
     "diskwala.fun": "DiskWala",
     "terabox.com": "TeraBox",
@@ -155,6 +167,21 @@ REDDIT_DOMAINS = (
     "redditmedia.com",
     "vxreddit.com",
     "rxddit.com",
+)
+
+SPOTIFY_DOMAINS = (
+    "open.spotify.com",
+    "spotify.com",
+    "play.spotify.com",
+    "spotify.link",
+    "spoti.fi",
+)
+
+SOUNDCLOUD_DOMAINS = (
+    "soundcloud.com",
+    "m.soundcloud.com",
+    "on.soundcloud.com",
+    "snd.sc",
 )
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv"}
@@ -469,6 +496,10 @@ def detect_platform(url: str) -> str:
         return "Facebook"
     if any(host == d or host.endswith("." + d) for d in GITHUB_DOMAINS):
         return "GitHub"
+    if any(host == d or host.endswith("." + d) for d in SPOTIFY_DOMAINS):
+        return "Spotify"
+    if any(host == d or host.endswith("." + d) for d in SOUNDCLOUD_DOMAINS):
+        return "SoundCloud"
 
     for domain, name in PLATFORM_DOMAINS.items():
         if host == domain or host.endswith("." + domain):
@@ -571,7 +602,11 @@ def detect_link_type(url: str) -> str:
         return "document"
 
     # 7. Dedicated audio streaming
-    if any(host == d or host.endswith("." + d) for d in ("soundcloud.com", "bandcamp.com", "mixcloud.com")):
+    if (
+        any(host == d or host.endswith("." + d) for d in SPOTIFY_DOMAINS)
+        or any(host == d or host.endswith("." + d) for d in SOUNDCLOUD_DOMAINS)
+        or any(host == d or host.endswith("." + d) for d in ("bandcamp.com", "mixcloud.com"))
+    ):
         return "audio"
 
     # 8. Known news and editorial article domains
@@ -701,6 +736,132 @@ def is_tiktok_url(url: str) -> bool:
     """Check if URL belongs to TikTok."""
     host = _get_url_host(url)
     return any(host == d or host.endswith("." + d) for d in TIKTOK_DOMAINS)
+
+
+def is_spotify_url(url: str) -> bool:
+    """Check if URL belongs to Spotify."""
+    host = _get_url_host(url)
+    return any(host == d or host.endswith("." + d) for d in SPOTIFY_DOMAINS)
+
+
+def resolve_spotify_url(url: str) -> str:
+    """Resolve shortened spotify.link / spoti.fi URLs to canonical open.spotify.com links."""
+    if not url:
+        return url
+    host = _get_url_host(url)
+    if requests and any(host == d or host.endswith("." + d) for d in ("spotify.link", "spoti.fi")):
+        try:
+            r = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36"},
+                allow_redirects=True,
+                timeout=10,
+            )
+            if r.url and "spotify.com" in r.url:
+                return r.url
+        except Exception:
+            pass
+    return url
+
+
+def extract_spotify_track_id(url: str) -> Optional[str]:
+    """Extract the 22-character Spotify track ID from open.spotify.com/track/... or /intl-xx/track/..."""
+    if not url:
+        return None
+    m = re.search(r"spotify\.com/(?:intl-[a-zA-Z0-9-]+/)?(?:embed/)?track/([A-Za-z0-9]{22})", url)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"spotify:track:([A-Za-z0-9]{22})", url)
+    if m2:
+        return m2.group(1)
+    return None
+
+
+def extract_spotify_collection_info(url: str) -> Optional[Tuple[str, str]]:
+    """Extract ('playlist'|'album', id) from a Spotify playlist or album URL."""
+    if not url:
+        return None
+    m = re.search(r"spotify\.com/(?:intl-[a-zA-Z0-9-]+/)?(?:embed/)?(playlist|album)/([A-Za-z0-9]{22})", url)
+    if m:
+        return (m.group(1).lower(), m.group(2))
+    m2 = re.search(r"spotify:(playlist|album):([A-Za-z0-9]{22})", url)
+    if m2:
+        return (m2.group(1).lower(), m2.group(2))
+    return None
+
+
+def is_spotify_collection_url(url: str) -> bool:
+    """Return True if URL is a Spotify playlist or album link."""
+    return extract_spotify_collection_info(url) is not None
+
+
+def is_youtube_playlist_url(url: str) -> bool:
+    """Return True if URL is a dedicated YouTube playlist page (/playlist?list=...)."""
+    if not url or not is_youtube_url(url):
+        return False
+    try:
+        candidate = url if url.startswith(("http://", "https://")) else "https://" + url
+        parsed = urlparse(candidate)
+        qs = parse_qs(parsed.query)
+        if "/playlist" in parsed.path.lower() and qs.get("list"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_instagram_story_url(url: str) -> bool:
+    """Return True if URL points to an Instagram story (/stories/<username>/...)."""
+    if not url or not is_instagram_url(url):
+        return False
+    return bool(re.search(r"(?:instagram\.com|instagr\.am)/stories/([a-zA-Z0-9._]{1,30})", url))
+
+
+def extract_instagram_story_username(text: str) -> Optional[str]:
+    """Extract Instagram username from a story URL, profile URL, @handle, or plain username."""
+    if not text:
+        return None
+    raw = text.strip()
+    m_story = re.search(r"(?:instagram\.com|instagr\.am)/stories/([a-zA-Z0-9._]{1,30})", raw)
+    if m_story:
+        cand = m_story.group(1)
+        if cand.lower() not in ("highlights",):
+            return cand
+    m_prof = re.search(r"(?:instagram\.com|instagr\.am)/([a-zA-Z0-9._]{1,30})(?:/|\?|$)", raw)
+    if m_prof:
+        cand = m_prof.group(1)
+        if cand.lower() not in INSTAGRAM_RESERVED:
+            return cand
+    cleaned = raw.lstrip("@").strip().strip("/")
+    if re.match(r"^[a-zA-Z0-9._]{1,30}$", cleaned) and cleaned.lower() not in INSTAGRAM_RESERVED:
+        return cleaned
+    return None
+
+
+def is_soundcloud_url(url: str) -> bool:
+    """Check if URL belongs to SoundCloud."""
+    host = _get_url_host(url)
+    return any(host == d or host.endswith("." + d) for d in SOUNDCLOUD_DOMAINS)
+
+
+def resolve_soundcloud_url(url: str) -> str:
+    """Resolve shortened on.soundcloud.com / snd.sc URLs to canonical soundcloud.com links."""
+    if not url:
+        return url
+    host = _get_url_host(url)
+    if requests and any(host == d or host.endswith("." + d) for d in ("on.soundcloud.com", "snd.sc")):
+        try:
+            r = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36"},
+                allow_redirects=True,
+                timeout=10,
+            )
+            if r.url and "soundcloud.com" in r.url:
+                return r.url
+        except Exception:
+            pass
+    return url
 
 
 GITHUB_DOMAINS = (
@@ -977,17 +1138,27 @@ class MediaDownloader:
             return False
 
     def _get_effective_upload_limit_mb(self) -> float:
-        """Return effective single-file upload limit in MB (2000 MB for Local Bot API or MTProto, else 50 MB)."""
+        """Return effective single-file upload limit in MB, respecting admin dynamic cap and server ceiling."""
         if getattr(config, "LOCAL_BOT_API_URL", ""):
-            return max(float(getattr(config, "MAX_FILE_SIZE_MB", 2000.0)), 2000.0)
-        if self._is_mtproto_configured():
-            return 2000.0
-        if hasattr(config, "get_max_upload_mb"):
+            ceiling = max(float(getattr(config, "MAX_FILE_SIZE_MB", 2000.0)), 2000.0)
+        elif self._is_mtproto_configured():
+            ceiling = 2000.0
+        elif hasattr(config, "get_max_upload_mb"):
             try:
-                return float(config.get_max_upload_mb())
+                ceiling = float(config.get_max_upload_mb())
             except Exception:
-                pass
-        return float(getattr(config, "MAX_FILE_SIZE_MB", 50.0))
+                ceiling = float(getattr(config, "MAX_FILE_SIZE_MB", 50.0))
+        else:
+            ceiling = float(getattr(config, "MAX_FILE_SIZE_MB", 50.0))
+
+        try:
+            import analytics as _an
+            custom_cap = _an.get_setting_float("max_file_size_mb", 0.0)
+            if custom_cap > 0:
+                return min(ceiling, custom_cap)
+        except Exception:
+            pass
+        return ceiling
 
     @staticmethod
     def probe_video_metadata(video_path: Path) -> Tuple[Optional[int], Optional[int], int]:
@@ -1287,295 +1458,392 @@ class MediaDownloader:
             "filesize_mb": filesize_mb,
         }
 
-    def _download_twitter(self, url: str, temp_dir: Path) -> Optional[Dict[str, Any]]:
-        """Download Twitter/X post photos or videos via fxTwitter / vxTwitter API with maximum quality."""
-        if not requests:
+    def _fetch_twitter_status_json(self, tid: str) -> Optional[Dict[str, Any]]:
+        """Fetch structured tweet JSON from fxTwitter / vxTwitter APIs."""
+        if not requests or not tid:
             return None
-
-        m = re.search(r"status/(\d+)", url)
-        if not m:
-            return None
-        tid = m.group(1)
-
         headers = {
             "User-Agent": "TelegramBot (like TwitterBot)",
             "Accept": "application/json, text/plain, */*",
         }
-
-        # Multiple resilient API endpoints (fxtwitter, vxtwitter)
         endpoints = [
             f"https://api.fxtwitter.com/status/{tid}",
             f"https://api.fxtwitter.com/i/status/{tid}",
             f"https://api.vxtwitter.com/Twitter/status/{tid}",
         ]
-
-        data = None
         for endpoint in endpoints:
             try:
-                resp = requests.get(endpoint, headers=headers, timeout=4.0)
+                resp = requests.get(endpoint, headers=headers, timeout=6.0)
                 if resp.status_code == 200:
-                    try:
-                        res_json = resp.json()
-                        if res_json and isinstance(res_json, dict):
-                            data = res_json
-                            break
-                    except Exception:
-                        pass
+                    res_json = resp.json()
+                    if res_json and isinstance(res_json, dict):
+                        return res_json
             except Exception:
                 continue
+        return None
 
-        if not data:
-            return None
+    @staticmethod
+    def _extract_twitter_raw_items(tw: Dict[str, Any], root_data: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """Extract normalized list of media items (video/gif/photo) from a fxTwitter/vxTwitter tweet dict."""
+        media = tw.get("media") or {}
+        raw_items: List[Dict[str, Any]] = []
 
-        try:
-            tw = data.get("tweet") or data
-            media = tw.get("media") or {}
-            title = tw.get("text") or data.get("text") or "X / Twitter Post"
-            uploader = (
-                (tw.get("author") or {}).get("name")
-                or data.get("user_name")
-                or (tw.get("author") or {}).get("screen_name")
-                or "X (Twitter)"
-            )
+        if isinstance(media, dict) and media.get("all"):
+            raw_items = list(media.get("all", []))
+        elif isinstance(media, dict) and (media.get("videos") or media.get("photos")):
+            for v in media.get("videos", []):
+                v_item = dict(v)
+                v_item["type"] = "video"
+                raw_items.append(v_item)
+            for p in media.get("photos", []):
+                p_item = dict(p)
+                p_item["type"] = "photo"
+                raw_items.append(p_item)
 
-            # Effective upload limit for a single file on Telegram
-            active_limit = self._get_effective_upload_limit_mb()
-            upload_limit_mb = 48.0 if active_limit <= 50.0 else (active_limit - 10.0)
-
-            # Helper to pick the absolute highest bitrate MP4 variant (4K, 1080p, 720p)
-            # that fits within the Telegram upload limit (or highest available if all fit / none fit)
-            def _select_best_twitter_video_url(item: Dict[str, Any]) -> str:
-                candidates = []
-                dur = float(item.get("duration") or 0)
-                for fmt in item.get("formats", []):
-                    u = fmt.get("url")
-                    if not u or ".m3u8" in u.lower() or fmt.get("container") == "m3u8":
-                        continue
-                    candidates.append((int(fmt.get("bitrate") or 0), u))
-
-                for var in item.get("variants", []):
-                    u = var.get("url")
-                    if not u or ".m3u8" in u.lower() or "mpegurl" in (var.get("content_type") or "").lower():
-                        continue
-                    candidates.append((int(var.get("bitrate") or 0), u))
-
-                if candidates:
-                    candidates.sort(key=lambda c: c[0], reverse=True)
-                    # If duration is known, prioritize the highest bitrate variant that safely fits under upload limit
-                    if dur > 0:
-                        fitting = [
-                            c for c in candidates
-                            if c[0] > 0 and ((c[0] * dur) / (8 * 1024 * 1024)) <= upload_limit_mb
-                        ]
-                        if fitting:
-                            return fitting[0][1]
-                    elif active_limit <= 50.0:
-                        # Cloud API mode with unknown duration: pick the highest quality under 3.5 Mbps to avoid 413
-                        safe_cloud = [c for c in candidates if 0 < c[0] <= 3500000]
-                        if safe_cloud:
-                            return safe_cloud[0][1]
-                    # If all exceed limit or in 2GB local mode, pick the highest candidate
-                    return candidates[0][1]
-
-                u = item.get("url") or ""
-                if ".m3u8" not in u.lower():
-                    return u
-                return ""
-
-            # Helper to ensure Twimg photos are downloaded in original uncompressed resolution
-            def _upgrade_twimg_photo_url(u: str) -> str:
-                if not u:
-                    return ""
-                if "twimg.com" in u:
-                    if "name=" in u:
-                        u = re.sub(r"name=[a-zA-Z0-9_]+", "name=orig", u)
-                    else:
-                        sep = "&" if "?" in u else "?"
-                        u = f"{u}{sep}name=orig"
-                return u
-
-            raw_items: List[Dict[str, Any]] = []
-
-            # 1. Standard fxtwitter media structure
-            if isinstance(media, dict) and media.get("all"):
-                raw_items = list(media.get("all", []))
-            elif isinstance(media, dict) and (media.get("videos") or media.get("photos")):
-                for v in media.get("videos", []):
-                    v_item = dict(v)
-                    v_item["type"] = "video"
-                    raw_items.append(v_item)
-                for p in media.get("photos", []):
-                    p_item = dict(p)
-                    p_item["type"] = "photo"
-                    raw_items.append(p_item)
-
-            # 2. vxTwitter media_extended or mediaURLs fallback
-            if not raw_items:
-                extended = data.get("media_extended") or tw.get("media_extended") or []
-                for item in extended:
-                    itype = item.get("type")
-                    if itype in ("image", "photo"):
-                        raw_items.append({"type": "photo", "url": item.get("url")})
-                    elif itype in ("video", "gif"):
-                        raw_items.append({
-                            "type": "video",
-                            "url": item.get("url"),
-                            "duration": item.get("duration", 0),
-                            "thumbnail_url": item.get("thumbnail_url"),
-                            "variants": item.get("variants") or item.get("formats"),
-                        })
-
-                if not raw_items:
-                    urls = data.get("mediaURLs") or tw.get("mediaURLs") or []
-                    for u in urls:
-                        if ".mp4" in u.lower():
-                            raw_items.append({"type": "video", "url": u})
-                        else:
-                            raw_items.append({"type": "photo", "url": u})
-
-            if not raw_items:
-                return None
-
-            def _download_item(idx: int, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not raw_items:
+            rd = root_data or {}
+            extended = rd.get("media_extended") or tw.get("media_extended") or []
+            for item in extended:
                 itype = item.get("type")
-                is_video = (itype in ("video", "gif")) or (".mp4" in (item.get("url") or "").lower())
-                if is_video:
-                    vid_url = _select_best_twitter_video_url(item)
-                    if not vid_url:
-                        return None
-                    fpath = temp_dir / f"{tid}_{idx}.mp4"
-                    r = requests.get(vid_url, headers=headers, stream=True, timeout=30)
+                if itype in ("image", "photo"):
+                    raw_items.append({"type": "photo", "url": item.get("url")})
+                elif itype in ("video", "gif"):
+                    raw_items.append({
+                        "type": itype,
+                        "url": item.get("url"),
+                        "duration": item.get("duration", 0),
+                        "thumbnail_url": item.get("thumbnail_url"),
+                        "variants": item.get("variants") or item.get("formats"),
+                    })
+
+            if not raw_items:
+                urls = rd.get("mediaURLs") or tw.get("mediaURLs") or []
+                for u in urls:
+                    if ".mp4" in str(u).lower():
+                        raw_items.append({"type": "video", "url": u})
+                    else:
+                        raw_items.append({"type": "photo", "url": u})
+
+        return raw_items[:20]
+
+    def _download_twitter_media_list(
+        self,
+        raw_items: List[Dict[str, Any]],
+        tid: str,
+        prefix: str,
+        temp_dir: Path,
+        resolution: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """
+        Download a tweet's media items concurrently.
+        Returns (downloaded_items, video_quality_variants).
+        """
+        if not raw_items or not requests:
+            return ([], [])
+
+        headers = {
+            "User-Agent": "TelegramBot (like TwitterBot)",
+            "Accept": "*/*",
+        }
+        active_limit = self._get_effective_upload_limit_mb()
+        upload_limit_mb = 48.0 if active_limit <= 50.0 else (active_limit - 10.0)
+        collected_variants: List[Dict[str, Any]] = []
+
+        def _extract_height_from_url(u: str) -> int:
+            m_res = re.search(r"/(\d{3,4})x(\d{3,4})/", u or "")
+            if m_res:
+                return min(int(m_res.group(1)), int(m_res.group(2)))
+            return 0
+
+        def _select_video_url(item: Dict[str, Any]) -> str:
+            candidates = []
+            dur = float(item.get("duration") or 0)
+            for src_key in ("formats", "variants"):
+                for fmt in item.get(src_key) or []:
+                    u = fmt.get("url") or ""
+                    if not u or ".m3u8" in u.lower() or fmt.get("container") == "m3u8" or "mpegurl" in (fmt.get("content_type") or "").lower():
+                        continue
+                    br = int(fmt.get("bitrate") or 0)
+                    h = int(fmt.get("height") or 0) or _extract_height_from_url(u)
+                    candidates.append({"bitrate": br, "height": h, "url": u})
+
+            # Deduplicate by URL and sort descending by bitrate/height
+            seen_u = set()
+            uniq = []
+            for c in sorted(candidates, key=lambda x: (x["bitrate"], x["height"]), reverse=True):
+                if c["url"] not in seen_u:
+                    seen_u.add(c["url"])
+                    uniq.append(c)
+
+            if uniq and not collected_variants:
+                for c in uniq:
+                    lbl = f"{c['height']}p" if c["height"] else (f"{max(1, c['bitrate'] // 1000)}k" if c["bitrate"] else "HD")
+                    collected_variants.append({"height": c["height"], "bitrate": c["bitrate"], "label": lbl, "url": c["url"]})
+
+            if uniq:
+                # If user requested a specific resolution (e.g. 360, 480, 720, 1080)
+                if resolution and resolution > 0:
+                    matching = [c for c in uniq if c["height"] > 0 and c["height"] <= resolution + 60]
+                    if matching:
+                        return matching[0]["url"]
+                    # Fallback by index tier if heights aren't in URL
+                    if resolution <= 480 and len(uniq) >= 2:
+                        return uniq[-1]["url"]
+                    if resolution <= 720 and len(uniq) >= 3:
+                        return uniq[1]["url"]
+
+                if dur > 0:
+                    fitting = [
+                        c for c in uniq
+                        if c["bitrate"] > 0 and ((c["bitrate"] * dur) / (8 * 1024 * 1024)) <= upload_limit_mb
+                    ]
+                    if fitting:
+                        return fitting[0]["url"]
+                elif active_limit <= 50.0:
+                    safe_cloud = [c for c in uniq if 0 < c["bitrate"] <= 3500000]
+                    if safe_cloud:
+                        return safe_cloud[0]["url"]
+                return uniq[0]["url"]
+
+            u = item.get("url") or ""
+            return u if ".m3u8" not in u.lower() else ""
+
+        def _upgrade_twimg_photo_url(u: str) -> str:
+            if not u:
+                return ""
+            if "twimg.com" in u:
+                if "name=" in u:
+                    u = re.sub(r"name=[a-zA-Z0-9_]+", "name=orig", u)
+                else:
+                    sep = "&" if "?" in u else "?"
+                    u = f"{u}{sep}name=orig"
+            return u
+
+        def _dl_one(idx: int, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            itype = item.get("type")
+            is_video = (itype in ("video", "gif")) or (".mp4" in (item.get("url") or "").lower())
+            if is_video:
+                vid_url = _select_video_url(item)
+                if not vid_url:
+                    return None
+                fpath = temp_dir / f"{prefix}_{tid}_{idx}.mp4"
+                try:
+                    r = requests.get(vid_url, headers=headers, stream=True, timeout=35)
                     if r.status_code == 200:
                         with open(fpath, "wb") as f:
                             for chunk in r.iter_content(STREAM_CHUNK_SIZE):
                                 if chunk:
                                     f.write(chunk)
-                        return {
-                            "type": "video",
-                            "file": fpath,
-                            "duration": int(item.get("duration") or 0),
-                            "thumbnail": item.get("thumbnail_url"),
-                        }
-                else:
-                    p_url = _upgrade_twimg_photo_url(item.get("url") or "")
-                    if not p_url:
-                        return None
-                    ext = ".png" if ".png" in p_url.lower() else (".webp" if ".webp" in p_url.lower() else ".jpg")
-                    fpath = temp_dir / f"{tid}_{idx}{ext}"
+                        if fpath.exists() and fpath.stat().st_size > 200:
+                            thumb_f = self._extract_video_thumbnail(fpath, temp_dir)
+                            return {
+                                "idx": idx,
+                                "type": "gif" if itype == "gif" else "video",
+                                "file": fpath,
+                                "duration": int(item.get("duration") or 0) or self._get_file_duration(fpath),
+                                "thumbnail": item.get("thumbnail_url"),
+                                "thumb_file": thumb_f,
+                                "width": item.get("width"),
+                                "height": item.get("height"),
+                            }
+                except Exception as ve:
+                    logger.debug("Twitter video item %d failed: %s", idx, ve)
+            else:
+                p_url = _upgrade_twimg_photo_url(item.get("url") or "")
+                if not p_url:
+                    return None
+                ext = ".png" if ".png" in p_url.lower() else (".webp" if ".webp" in p_url.lower() else ".jpg")
+                fpath = temp_dir / f"{prefix}_{tid}_{idx}{ext}"
+                try:
                     r = requests.get(p_url, headers=headers, timeout=20)
                     if r.status_code == 200 and r.content:
-                        with open(fpath, "wb") as f:
-                            f.write(r.content)
+                        fpath.write_bytes(r.content)
                         valid_img = sanitize_image_file(fpath)
                         if valid_img:
                             return {
+                                "idx": idx,
                                 "type": "photo",
                                 "file": valid_img,
                                 "duration": 0,
                                 "thumbnail": p_url,
+                                "thumb_file": None,
                             }
-                return None
+                except Exception as pe:
+                    logger.debug("Twitter photo item %d failed: %s", idx, pe)
+            return None
 
-            # Concurrently download items
-            downloaded: List[Dict[str, Any]] = []
-            if len(raw_items) == 1:
-                res = _download_item(0, raw_items[0])
-                if res:
-                    downloaded.append(res)
-            else:
-                max_w = min(len(raw_items), 5)
-                with ThreadPoolExecutor(max_workers=max_w) as pool:
-                    futures = [pool.submit(_download_item, idx, itm) for idx, itm in enumerate(raw_items)]
-                    for fut in futures:
-                        try:
-                            res = fut.result()
-                            if res:
-                                downloaded.append(res)
-                        except Exception as e:
-                            logger.debug("Failed downloading twitter item: %s", e)
+        downloaded: List[Dict[str, Any]] = []
+        if len(raw_items) == 1:
+            res = _dl_one(0, raw_items[0])
+            if res:
+                downloaded.append(res)
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(raw_items), 5)) as pool:
+                futs = [pool.submit(_dl_one, idx, itm) for idx, itm in enumerate(raw_items)]
+                for fut in futs:
+                    try:
+                        res = fut.result()
+                        if res:
+                            downloaded.append(res)
+                    except Exception:
+                        pass
+            downloaded.sort(key=lambda x: x.get("idx", 0))
 
-            if not downloaded:
-                return None
+        return (downloaded, collected_variants)
 
-            if len(downloaded) == 1:
-                first = downloaded[0]
-                target_file = first["file"]
-                mb = target_file.stat().st_size / (1024 * 1024)
-                is_vid = first["type"] == "video"
-                duration = first.get("duration", 0)
-                is_compressed = False
-                is_split = False
-                out_files = [target_file]
+    def _download_twitter(
+        self,
+        url: str,
+        temp_dir: Path,
+        resolution: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Comprehensive X (Twitter) extractor supporting:
+        - Videos & GIFs (with quality variants for HD quality switcher)
+        - Single photos & multi-photo albums (up to 20 photos)
+        - Text-only tweets
+        - Quote-Tweets (quoting tweet on top + original quoted tweet & media below)
+        - Reply-Tweets (parent tweet on top + arrow + reply tweet & media below)
+        """
+        if not requests:
+            return None
 
-                if is_vid and mb > active_limit:
+        # Resolve shortened t.co links first
+        if _get_url_host(url) in ("t.co",):
+            try:
+                r_redir = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=True, timeout=8)
+                if r_redir.url:
+                    url = r_redir.url
+            except Exception:
+                pass
+
+        m = re.search(r"status(?:es)?/(\d+)", url)
+        if not m:
+            return None
+        tid = m.group(1)
+
+        data = self._fetch_twitter_status_json(tid)
+        if not data:
+            return None
+
+        try:
+            tw = data.get("tweet") or data
+            author_obj = tw.get("author") or {}
+            author_name = (author_obj.get("name") or data.get("user_name") or "X User").strip()
+            author_handle = (author_obj.get("screen_name") or data.get("user_screen_name") or "").strip().lstrip("@")
+            tweet_text = (tw.get("text") or data.get("text") or "").strip()
+            tweet_url = tw.get("url") or f"https://x.com/{author_handle or 'i'}/status/{tid}"
+
+            # 1. Download main tweet media
+            main_raw = self._extract_twitter_raw_items(tw, data)
+            main_media, video_variants = self._download_twitter_media_list(
+                main_raw, tid, "tw_main", temp_dir, resolution=resolution
+            )
+
+            # 2. Extract & download Quote-Tweet (if present)
+            quote_info = None
+            quote_obj = tw.get("quote")
+            if isinstance(quote_obj, dict) and (quote_obj.get("text") or quote_obj.get("media") or quote_obj.get("id")):
+                q_auth = quote_obj.get("author") or {}
+                q_id = str(quote_obj.get("id") or f"q_{tid}")
+                q_handle = (q_auth.get("screen_name") or "").strip().lstrip("@")
+                q_raw = self._extract_twitter_raw_items(quote_obj)
+                q_media, q_variants = self._download_twitter_media_list(q_raw, q_id, "tw_quote", temp_dir)
+                if q_variants and not video_variants:
+                    video_variants = q_variants
+                quote_info = {
+                    "id": q_id,
+                    "author_name": (q_auth.get("name") or q_handle or "X User").strip(),
+                    "author_handle": q_handle,
+                    "text": (quote_obj.get("text") or "").strip(),
+                    "url": quote_obj.get("url") or (f"https://x.com/{q_handle or 'i'}/status/{q_id}" if q_id.isdigit() else ""),
+                    "media": q_media,
+                }
+
+            # 3. Extract & download Parent Tweet if this tweet is a Reply
+            parent_info = None
+            parent_id = str(tw.get("replying_to_status") or "").strip()
+            if parent_id and parent_id.isdigit() and parent_id != tid:
+                p_data = self._fetch_twitter_status_json(parent_id)
+                if p_data:
+                    p_tw = p_data.get("tweet") or p_data
+                    p_auth = p_tw.get("author") or {}
+                    p_handle = (p_auth.get("screen_name") or p_data.get("user_screen_name") or "").strip().lstrip("@")
+                    p_raw = self._extract_twitter_raw_items(p_tw, p_data)
+                    p_media, _ = self._download_twitter_media_list(p_raw, parent_id, "tw_parent", temp_dir)
+                    parent_info = {
+                        "id": parent_id,
+                        "author_name": (p_auth.get("name") or p_data.get("user_name") or p_handle or "X User").strip(),
+                        "author_handle": p_handle,
+                        "text": (p_tw.get("text") or p_data.get("text") or "").strip(),
+                        "url": p_tw.get("url") or f"https://x.com/{p_handle or 'i'}/status/{parent_id}",
+                        "media": p_media,
+                    }
+
+            # Compute total file sizes and primary file path
+            all_files: List[Path] = []
+            for bucket in (main_media, (quote_info or {}).get("media") or [], (parent_info or {}).get("media") or []):
+                for item in bucket:
+                    fp = item.get("file")
+                    if fp and Path(fp).exists():
+                        all_files.append(Path(fp))
+
+            total_mb = sum(f.stat().st_size for f in all_files) / (1024 * 1024) if all_files else 0.0
+            primary_file = all_files[0] if all_files else None
+
+            # Handle oversized single video if needed
+            active_limit = self._get_effective_upload_limit_mb()
+            is_compressed = False
+            is_split = False
+            if len(main_media) == 1 and main_media[0]["type"] in ("video", "gif"):
+                v_file = main_media[0]["file"]
+                v_mb = v_file.stat().st_size / (1024 * 1024)
+                v_dur = main_media[0].get("duration", 0)
+                if v_mb > active_limit:
                     if config.ENABLE_VIDEO_COMPRESSION:
-                        logger.info(
-                            "Twitter video (%.1f MB) exceeds limit (%.0f MB); attempting compression...",
-                            mb,
-                            active_limit,
-                        )
-                        comp = self._compress_video_to_fit(target_file, temp_dir, duration=duration)
+                        comp = self._compress_video_to_fit(v_file, temp_dir, duration=v_dur)
                         if comp and comp.exists():
-                            target_file = comp
-                            out_files = [target_file]
-                            mb = target_file.stat().st_size / (1024 * 1024)
+                            main_media[0]["file"] = comp
+                            primary_file = comp
+                            total_mb = comp.stat().st_size / (1024 * 1024)
                             is_compressed = True
-
                     if not is_compressed and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
                         parts = self._split_video_into_parts(
-                            target_file,
+                            v_file,
                             temp_dir,
                             target_part_size_mb=(44.0 if active_limit <= 50.0 else None),
-                            duration=duration,
+                            duration=v_dur,
                         )
                         if len(parts) > 1:
-                            out_files = parts
-                            target_file = parts[0]
+                            main_media[0]["split_parts"] = parts
                             is_split = True
-                            logger.info("Auto-split Twitter video into %d parts", len(parts))
-                        else:
-                            raise DownloaderError(
-                                f"Twitter video is {mb:.1f} MB, which exceeds the {active_limit:.0f} MB upload limit."
-                            )
-                    elif not is_compressed:
-                        raise DownloaderError(
-                            f"Twitter video is {mb:.1f} MB, which exceeds the {active_limit:.0f} MB upload limit."
-                        )
 
-                thumb_file = self._extract_video_thumbnail(target_file, temp_dir) if is_vid else None
-                return {
-                    "type": "video" if is_vid else "photo",
-                    "file_path": target_file,
-                    "file_paths": out_files,
-                    "dir_path": temp_dir,
-                    "title": title,
-                    "uploader": uploader,
-                    "duration": duration,
-                    "thumbnail": first.get("thumbnail"),
-                    "thumb_file": thumb_file,
-                    "filesize_mb": mb,
-                    "is_compressed": is_compressed,
-                    "is_split": is_split,
-                }
-            else:
-                files = [d["file"] for d in downloaded]
-                valid_files = [f for f in files if (f.stat().st_size / (1024 * 1024)) <= config.MAX_FILE_SIZE_MB]
-                if not valid_files:
-                    raise DownloaderError(
-                        f"Media items exceed Telegram's {config.MAX_FILE_SIZE_MB:.0f} MB upload limit."
-                    )
-                mb = sum(f.stat().st_size for f in valid_files) / (1024 * 1024)
-                return {
-                    "type": "album",
-                    "file_path": valid_files[0],
-                    "file_paths": valid_files,
-                    "dir_path": temp_dir,
-                    "title": title,
-                    "uploader": uploader,
-                    "duration": 0,
-                    "thumbnail": downloaded[0].get("thumbnail"),
-                    "filesize_mb": mb,
-                }
+            return {
+                "type": "twitter_post",
+                "platform": "X (Twitter)",
+                "dir_path": temp_dir,
+                "file_path": primary_file,
+                "file_paths": all_files,
+                "title": tweet_text or f"Tweet by {author_name}",
+                "uploader": author_name,
+                "author_name": author_name,
+                "author_handle": author_handle,
+                "tweet_text": tweet_text,
+                "tweet_url": tweet_url,
+                "tweet_id": tid,
+                "main_media": main_media,
+                "quote": quote_info,
+                "parent": parent_info,
+                "video_variants": video_variants,
+                "likes": int(tw.get("likes") or 0),
+                "retweets": int(tw.get("retweets") or 0),
+                "views": int(tw.get("views") or 0),
+                "duration": main_media[0].get("duration", 0) if main_media else 0,
+                "thumb_file": main_media[0].get("thumb_file") if main_media else None,
+                "filesize_mb": total_mb,
+                "is_compressed": is_compressed,
+                "is_split": is_split,
+            }
         except Exception as e:
             logger.warning("Error in Twitter extraction: %s", e)
 
@@ -2306,7 +2574,7 @@ class MediaDownloader:
             images = tt_data.get("images") or []
             if images:
                 img_paths = []
-                for idx, img_url in enumerate(images[:10]):
+                for idx, img_url in enumerate(images[:20]):
                     try:
                         i_resp = requests.get(img_url, headers=headers, timeout=15)
                         if i_resp.status_code == 200 and i_resp.content:
@@ -2616,7 +2884,7 @@ class MediaDownloader:
             li_items = re.findall(r'<li\b[^>]*>([\s\S]*?)</li>', d_html) or [d_html]
             tasks = []
 
-            for idx, li_block in enumerate(li_items[:10]):
+            for idx, li_block in enumerate(li_items[:20]):
                 btn_matches = re.findall(r'href=["\'](https://dl\.snapcdn\.app/saveinsta\?token=[^\s"\'<>]+)["\']', li_block)
                 if not btn_matches:
                     continue
@@ -2816,7 +3084,7 @@ class MediaDownloader:
                 elif status == "picker" and c_data.get("picker"):
                     picker_items = c_data["picker"]
                     picker_tasks = []
-                    for idx, item in enumerate(picker_items[:10]):
+                    for idx, item in enumerate(picker_items[:20]):
                         p_url = item.get("url")
                         if not p_url:
                             continue
@@ -3127,7 +3395,7 @@ class MediaDownloader:
                         edges = (media_data.get("edge_sidecar_to_children") or {}).get("edges") or []
                         items_to_download = []
                         if edges:
-                            for edge in edges[:10]:
+                            for edge in edges[:20]:
                                 node = edge.get("node") or {}
                                 if node.get("is_video") and node.get("video_url"):
                                     items_to_download.append(("video", node.get("video_url")))
@@ -5563,6 +5831,1260 @@ class MediaDownloader:
             "filesize_mb": filesize_mb,
         }
 
+    @staticmethod
+    def _sanitize_audio_filename(artist: str, title: str, fallback: str = "track") -> str:
+        """Build a clean, filesystem-safe filename like 'Artist - Title.mp3'."""
+        a = re.sub(r'[\\/*?:"<>|\r\n\t]+', " ", (artist or "")).strip()
+        t = re.sub(r'[\\/*?:"<>|\r\n\t]+', " ", (title or "")).strip()
+        if a and t and a.lower() not in t.lower():
+            base = f"{a} - {t}"
+        else:
+            base = t or a or fallback
+        base = re.sub(r"\s+", " ", base).strip(" .-")[:80].strip()
+        return f"{base or fallback}.mp3"
+
+    @staticmethod
+    def _prepare_audio_cover_art(
+        cover_url: Optional[str],
+        temp_dir: Path,
+        prefix: str = "cover",
+    ) -> Tuple[Optional[Path], Optional[Path]]:
+        """
+        Download cover artwork and return (full_cover_jpg_for_id3, tg_thumb_320px_under_200kb).
+        Telegram silently drops send_audio thumbnails > 200 KB or > 320x320, so we prepare both.
+        """
+        if not cover_url or not requests:
+            return (None, None)
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            )
+        }
+        try:
+            r = requests.get(cover_url, headers=headers, timeout=15)
+            if r.status_code != 200 or len(r.content) < 200:
+                return (None, None)
+            raw_path = temp_dir / f"{prefix}_raw.img"
+            raw_path.write_bytes(r.content)
+            full_path = temp_dir / f"{prefix}_full.jpg"
+            tg_thumb_path = temp_dir / f"{prefix}_tg_thumb.jpg"
+
+            if Image:
+                with Image.open(raw_path) as img:
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
+                    # Full cover for MP3 ID3 APIC (capped at 1000x1000 for fast embedding)
+                    full_img = img.copy()
+                    full_img.thumbnail((1000, 1000), getattr(Image, "Resampling", Image).LANCZOS)
+                    full_img.save(full_path, "JPEG", quality=92, optimize=True)
+
+                    # Compact 320x320 thumbnail strictly under 200 KB for Telegram player
+                    thumb_img = img.copy()
+                    thumb_img.thumbnail((320, 320), getattr(Image, "Resampling", Image).LANCZOS)
+                    for q in (88, 78, 65):
+                        thumb_img.save(tg_thumb_path, "JPEG", quality=q, optimize=True)
+                        if tg_thumb_path.stat().st_size <= 190 * 1024:
+                            break
+                raw_path.unlink(missing_ok=True)
+                return (
+                    full_path if full_path.exists() else None,
+                    tg_thumb_path if tg_thumb_path.exists() else full_path,
+                )
+            else:
+                raw_path.replace(full_path)
+                return (full_path, full_path)
+        except Exception as e:
+            logger.debug("Cover art preparation failed for %s: %s", cover_url, e)
+            return (None, None)
+
+    @staticmethod
+    def _tag_mp3_file(
+        mp3_path: Path,
+        title: str,
+        artist: str = "",
+        album: str = "",
+        year: str = "",
+        cover_path: Optional[Path] = None,
+        source_url: str = "",
+    ) -> Path:
+        """
+        Embed complete ID3v2.3 tags (TIT2, TPE1, TPE2, TALB, TDRC/TYER, COMM, APIC front cover)
+        into an MP3 file using mutagen, with FFmpeg stream-copy fallback.
+        """
+        if not mp3_path or not mp3_path.exists():
+            return mp3_path
+
+        clean_title = (title or "Audio").strip()
+        clean_artist = (artist or "").strip()
+        clean_album = (album or "").strip()
+        clean_year = re.sub(r"[^0-9]", "", str(year or ""))[:4]
+        has_cover = bool(cover_path and Path(cover_path).exists() and Path(cover_path).stat().st_size > 100)
+
+        if MUTAGEN_AVAILABLE and ID3 is not None:
+            try:
+                try:
+                    tags = ID3(str(mp3_path))
+                except ID3NoHeaderError:
+                    tags = ID3()
+
+                tags.delall("TIT2")
+                tags.add(TIT2(encoding=3, text=clean_title))
+
+                if clean_artist:
+                    tags.delall("TPE1")
+                    tags.add(TPE1(encoding=3, text=clean_artist))
+                    tags.delall("TPE2")
+                    tags.add(TPE2(encoding=3, text=clean_artist))
+
+                if clean_album:
+                    tags.delall("TALB")
+                    tags.add(TALB(encoding=3, text=clean_album))
+
+                if clean_year:
+                    tags.delall("TDRC")
+                    tags.add(TDRC(encoding=3, text=clean_year))
+                    tags.delall("TYER")
+                    tags.add(TYER(encoding=3, text=clean_year))
+
+                if source_url:
+                    tags.delall("COMM")
+                    tags.add(COMM(encoding=3, lang="eng", desc="source", text=source_url))
+
+                if has_cover:
+                    tags.delall("APIC")
+                    cover_bytes = Path(cover_path).read_bytes()
+                    tags.add(
+                        APIC(
+                            encoding=3,
+                            mime="image/jpeg",
+                            type=3,  # Front Cover
+                            desc="Cover",
+                            data=cover_bytes,
+                        )
+                    )
+
+                tags.save(str(mp3_path), v2_version=3)
+                return mp3_path
+            except Exception as e:
+                logger.warning("Mutagen ID3 tagging failed (%s); falling back to FFmpeg tagging...", e)
+
+        # Fallback: FFmpeg ID3v2.3 metadata & attached picture stream copy
+        try:
+            tagged_tmp = mp3_path.with_suffix(".tagged.mp3")
+            cmd = [FFMPEG_EXE, "-y", "-i", str(mp3_path)]
+            if has_cover:
+                cmd.extend(["-i", str(cover_path), "-map", "0:a", "-map", "1:v", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic"])
+            else:
+                cmd.extend(["-map", "0:a"])
+            cmd.extend(["-c:a", "copy", "-id3v2_version", "3", "-metadata", f"title={clean_title}"])
+            if clean_artist:
+                cmd.extend(["-metadata", f"artist={clean_artist}", "-metadata", f"album_artist={clean_artist}"])
+            if clean_album:
+                cmd.extend(["-metadata", f"album={clean_album}"])
+            if clean_year:
+                cmd.extend(["-metadata", f"date={clean_year}"])
+            if source_url:
+                cmd.extend(["-metadata", f"comment={source_url}"])
+            cmd.append(str(tagged_tmp))
+
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=30)
+            if tagged_tmp.exists() and tagged_tmp.stat().st_size > 1024:
+                tagged_tmp.replace(mp3_path)
+        except Exception as e:
+            logger.debug("FFmpeg ID3 fallback tagging failed: %s", e)
+
+        return mp3_path
+
+    def _extract_spotify_metadata(self, url: str) -> Dict[str, Any]:
+        """
+        Extract track title, artist(s), album, release year, duration, and high-res cover URL
+        from a public Spotify track link without requiring API credentials.
+        Uses a 3-tier resilient pipeline: Embed __NEXT_DATA__ -> Track Page OpenGraph -> oEmbed API.
+        """
+        if not requests:
+            raise DownloaderError("Network library unavailable for Spotify metadata extraction.")
+
+        resolved = resolve_spotify_url(url)
+        track_id = extract_spotify_track_id(resolved)
+        if not track_id:
+            if any(seg in resolved.lower() for seg in ("/playlist/", "/album/", "/artist/", "/episode/", "/show/")):
+                raise DownloaderError(
+                    "در حال حاضر فقط دانلود تک‌آهنگ اسپاتیفای (Track) پشتیبانی می‌شود. لطفاً لینک مستقیم خود آهنگ را بفرستید."
+                )
+            raise DownloaderError("لینک اسپاتیفای معتبر نیست. لطفاً لینک مستقیم یک آهنگ (Track) را ارسال کنید.")
+
+        canonical_url = f"https://open.spotify.com/track/{track_id}"
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+        meta: Dict[str, Any] = {
+            "track_id": track_id,
+            "canonical_url": canonical_url,
+            "title": "",
+            "artist": "",
+            "album": "",
+            "year": "",
+            "duration": 0,
+            "cover_url": "",
+        }
+
+        # Tier 1: Spotify Embed page (__NEXT_DATA__ JSON — cleanest & fastest structured metadata)
+        try:
+            r_emb = requests.get(f"https://open.spotify.com/embed/track/{track_id}", headers=headers, timeout=12)
+            if r_emb.status_code == 200 and r_emb.text:
+                m_nd = re.search(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', r_emb.text, re.DOTALL)
+                if m_nd:
+                    nd = json.loads(m_nd.group(1))
+                    entity = (
+                        nd.get("props", {})
+                        .get("pageProps", {})
+                        .get("state", {})
+                        .get("data", {})
+                        .get("entity", {})
+                    )
+                    if isinstance(entity, dict) and entity:
+                        meta["title"] = (entity.get("name") or entity.get("title") or "").strip()
+                        artists_raw = entity.get("artists") or []
+                        artist_names = [a.get("name", "").strip() for a in artists_raw if isinstance(a, dict) and a.get("name")]
+                        if artist_names:
+                            meta["artist"] = ", ".join(artist_names)
+                        elif entity.get("subtitle"):
+                            meta["artist"] = str(entity.get("subtitle")).strip()
+
+                        dur_ms = entity.get("duration") or entity.get("duration_ms") or 0
+                        if isinstance(dur_ms, (int, float)) and dur_ms > 0:
+                            meta["duration"] = int(round(dur_ms / 1000.0)) if dur_ms > 1000 else int(dur_ms)
+
+                        rel = entity.get("releaseDate") or {}
+                        if isinstance(rel, dict) and rel.get("isoString"):
+                            meta["year"] = str(rel["isoString"])[:4]
+                        elif isinstance(rel, str) and len(rel) >= 4:
+                            meta["year"] = rel[:4]
+
+                        # Album name if present
+                        alb = entity.get("albumOfTrack") or entity.get("album") or {}
+                        if isinstance(alb, dict) and alb.get("name"):
+                            meta["album"] = str(alb["name"]).strip()
+
+                        # Highest resolution cover art
+                        images = (
+                            (entity.get("visualIdentity") or {}).get("image")
+                            or (entity.get("coverArt") or {}).get("sources")
+                            or (alb.get("images") if isinstance(alb, dict) else None)
+                            or []
+                        )
+                        if isinstance(images, list) and images:
+                            valid_imgs = [im for im in images if isinstance(im, dict) and im.get("url")]
+                            if valid_imgs:
+                                valid_imgs.sort(key=lambda im: int(im.get("maxWidth") or im.get("width") or 0), reverse=True)
+                                meta["cover_url"] = valid_imgs[0]["url"]
+        except Exception as e:
+            logger.debug("Spotify embed metadata parse failed for %s: %s", track_id, e)
+
+        # Tier 2: Full track page OpenGraph metadata (fills album, release date, or fallback title/artist)
+        if not (meta["title"] and meta["artist"] and meta["cover_url"] and meta["album"]):
+            try:
+                r_page = requests.get(canonical_url, headers=headers, timeout=12)
+                if r_page.status_code == 200 and r_page.text and BeautifulSoup:
+                    soup = BeautifulSoup(r_page.text, "html.parser")
+
+                    def _meta_content(prop=None, name=None):
+                        tag = soup.find("meta", property=prop) if prop else soup.find("meta", attrs={"name": name})
+                        return (tag.get("content") or "").strip() if tag else ""
+
+                    og_title = _meta_content(prop="og:title")
+                    og_desc = _meta_content(prop="og:description")
+                    og_img = _meta_content(prop="og:image")
+                    m_dur = _meta_content(name="music:duration")
+                    m_rel = _meta_content(name="music:release_date")
+                    m_art = _meta_content(name="music:musician_description")
+
+                    if not meta["title"] and og_title:
+                        meta["title"] = og_title
+                    if not meta["cover_url"] and og_img:
+                        meta["cover_url"] = og_img
+                    if not meta["duration"] and m_dur.isdigit():
+                        meta["duration"] = int(m_dur)
+                    if not meta["year"] and len(m_rel) >= 4:
+                        meta["year"] = m_rel[:4]
+                    if not meta["artist"] and m_art:
+                        meta["artist"] = m_art
+
+                    # Parse og:description: e.g. "Artist · Album · Song · 2021" or "Listen to X on Spotify. Artist · Song · 2021"
+                    if og_desc:
+                        desc_clean = re.sub(r"^Listen to .*? on Spotify\.\s*", "", og_desc, flags=re.IGNORECASE).strip()
+                        parts = [p.strip() for p in desc_clean.split("·") if p.strip()]
+                        if parts:
+                            if not meta["artist"]:
+                                meta["artist"] = parts[0]
+                            for p_item in parts[1:]:
+                                if re.match(r"^(19|20)\d{2}$", p_item):
+                                    if not meta["year"]:
+                                        meta["year"] = p_item
+                                elif p_item.lower() not in ("song", "single", "track", "ep", "podcast"):
+                                    if not meta["album"]:
+                                        meta["album"] = p_item
+
+                    # Parse <title>: e.g. "Blinding Lights - song and lyrics by The Weeknd | Spotify"
+                    if not meta["artist"] and soup.title and soup.title.text:
+                        t_txt = soup.title.text.strip()
+                        m_by = re.search(r"by\s+(.+?)\s*\|\s*Spotify", t_txt, re.IGNORECASE)
+                        if m_by:
+                            meta["artist"] = m_by.group(1).strip()
+                        if not meta["title"] and " - " in t_txt:
+                            meta["title"] = t_txt.split(" - ", 1)[0].strip()
+            except Exception as e:
+                logger.debug("Spotify OpenGraph parse failed for %s: %s", track_id, e)
+
+        # Tier 3: Spotify Public oEmbed API (extremely reliable fallback for title & cover)
+        if not (meta["title"] and meta["cover_url"]):
+            try:
+                r_oe = requests.get(
+                    f"https://open.spotify.com/oembed?url={quote(canonical_url, safe='')}",
+                    headers=headers,
+                    timeout=10,
+                )
+                if r_oe.status_code == 200:
+                    oe = r_oe.json()
+                    if not meta["title"] and oe.get("title"):
+                        raw_t = str(oe["title"]).strip()
+                        meta["title"] = raw_t
+                    if not meta["cover_url"] and oe.get("thumbnail_url"):
+                        meta["cover_url"] = str(oe["thumbnail_url"]).strip()
+            except Exception as e:
+                logger.debug("Spotify oEmbed fetch failed for %s: %s", track_id, e)
+
+        if not meta["title"]:
+            raise DownloaderError("امکان خواندن اطلاعات این آهنگ از اسپاتیفای وجود نداشت. مطمئن شوید لینک عمومی و معتبر است.")
+
+        return meta
+
+    @staticmethod
+    def _score_youtube_music_candidate(
+        entry: Dict[str, Any],
+        target_title: str,
+        target_artist: str,
+        expected_duration: int = 0,
+    ) -> float:
+        """
+        Score a YouTube search result against Spotify track metadata so we select
+        the authentic YouTube Music / Official Audio stream rather than live/remix/covers.
+        """
+        score = 0.0
+        cand_title = (entry.get("title") or "").lower()
+        cand_channel = (entry.get("channel") or entry.get("uploader") or "").lower()
+        t_low = (target_title or "").lower()
+        a_low = (target_artist or "").lower()
+        primary_artist = a_low.split(",")[0].strip() if a_low else ""
+
+        # Official YouTube Music auto-generated "Artist - Topic" channel
+        if cand_channel.endswith(" - topic") or " - topic" in cand_channel:
+            score += 35.0
+        if primary_artist and primary_artist in cand_channel:
+            score += 20.0
+        if t_low and t_low in cand_title:
+            score += 20.0
+        if primary_artist and primary_artist in cand_title:
+            score += 10.0
+
+        if "official audio" in cand_title or "(audio)" in cand_title or "[audio]" in cand_title:
+            score += 12.0
+        elif "official lyric" in cand_title:
+            score += 6.0
+        elif "official music video" in cand_title or "official video" in cand_title:
+            score += 3.0
+
+        # Penalize covers, remixes, live, slowed/reverb unless present in Spotify title
+        penalties = (
+            "live", "cover", "remix", "slowed", "reverb", "nightcore", "karaoke",
+            "instrumental", "8d", "sped up", "reaction", "tutorial", "piano",
+            "guitar", "acoustic", "mashup", "parody", "1 hour", "loop", "shorts",
+        )
+        for bad_kw in penalties:
+            if bad_kw in cand_title and bad_kw not in t_low:
+                score -= 25.0
+
+        # Duration matching
+        cand_dur = entry.get("duration") or 0
+        if expected_duration > 0 and cand_dur and cand_dur > 0:
+            diff = abs(float(cand_dur) - float(expected_duration))
+            if diff <= 5:
+                score += 30.0
+            elif diff <= 15:
+                score += 20.0
+            elif diff <= 30:
+                score += 10.0
+            elif diff > 90:
+                score -= 35.0
+            else:
+                score -= 10.0
+
+        return score
+
+    def _search_youtube_music_url(
+        self,
+        title: str,
+        artist: str,
+        expected_duration: int = 0,
+    ) -> Optional[str]:
+        """Find the best matching official YouTube Music / YouTube audio URL for a Spotify track."""
+        if not yt_dlp:
+            return None
+
+        primary_artist = (artist or "").split(",")[0].strip()
+        queries = []
+        if primary_artist:
+            queries.append(f"ytsearch5:{primary_artist} - {title} Topic")
+            queries.append(f"ytsearch5:{primary_artist} - {title} official audio")
+            queries.append(f"ytsearch5:{primary_artist} {title}")
+        else:
+            queries.append(f"ytsearch5:{title} official audio")
+
+        best_url: Optional[str] = None
+        best_score = -9999.0
+
+        for q in queries:
+            try:
+                opts = self._get_ydl_base_opts(use_cookies=False, youtube_clients=["android_vr", "web"])
+                opts.update({
+                    "extract_flat": True,
+                    "skip_download": True,
+                    "noplaylist": True,
+                    "quiet": True,
+                })
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    res = ydl.extract_info(q, download=False)
+                entries = (res or {}).get("entries") or []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    vid_id = entry.get("id")
+                    entry_url = entry.get("url") or (f"https://www.youtube.com/watch?v={vid_id}" if vid_id else None)
+                    if not entry_url:
+                        continue
+                    if not entry_url.startswith("http"):
+                        entry_url = f"https://www.youtube.com/watch?v={entry_url}"
+                    sc = self._score_youtube_music_candidate(entry, title, artist, expected_duration)
+                    if sc > best_score:
+                        best_score = sc
+                        best_url = entry_url
+                # Early exit if we found an exact high-confidence official Topic/Audio match
+                if best_url and best_score >= 55.0:
+                    break
+            except Exception as e:
+                logger.debug("YouTube Music search failed for '%s': %s", q, e)
+                continue
+
+        return best_url
+
+    def _download_spotify(
+        self,
+        url: str,
+        temp_dir: Path,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Download a Spotify track by:
+        1. Extracting authentic track title, artist(s), album, year, duration & high-res cover from Spotify.
+        2. Finding the best matching official audio track on YouTube Music / YouTube.
+        3. Downloading high-quality 192 kbps MP3 (with multi-client yt-dlp + Cobalt + pytubefix fallback).
+        4. Embedding full ID3v2.3 tags + original Spotify front cover artwork.
+        """
+        meta = self._extract_spotify_metadata(url)
+        title = meta["title"]
+        artist = meta["artist"] or "Spotify"
+        album = meta["album"]
+        year = meta["year"]
+        expected_dur = meta["duration"]
+        cover_url = meta["cover_url"]
+        canonical_url = meta["canonical_url"]
+
+        logger.info("Spotify track resolved: '%s' by '%s' (album='%s', dur=%ds)", title, artist, album, expected_dur)
+
+        yt_url = self._search_youtube_music_url(title, artist, expected_duration=expected_dur)
+        if not yt_url:
+            raise DownloaderError(
+                f"آهنگ «{title}» ({artist}) در یوتیوب‌موزیک پیدا نشد."
+            )
+
+        # Download MP3 from the matched YouTube Music URL using resilient multi-engine YouTube pipeline
+        mp3_path: Optional[Path] = None
+        dl_err: Optional[Exception] = None
+
+        if yt_dlp:
+            has_cookies = self._is_valid_cookie_file(getattr(config, "COOKIES_FILE", None))
+            attempts = [
+                {"use_cookies": True, "clients": ["tv", "web_embedded"], "use_proxy": True},
+                {"use_cookies": False, "clients": ["tv_samsung", "visionos", "android_vr"], "use_proxy": True},
+                {"use_cookies": False, "clients": ["android_vr", "tv"], "use_proxy": False},
+            ]
+            if not has_cookies:
+                attempts = [a for a in attempts if not a["use_cookies"]]
+
+            for att in attempts:
+                cur_opts = self._get_ydl_base_opts(
+                    use_cookies=att["use_cookies"],
+                    youtube_clients=att["clients"],
+                    use_proxy=att["use_proxy"],
+                )
+                cur_opts.update({
+                    "paths": {"home": temp_dir.as_posix()},
+                    "outtmpl": {"default": "sp_audio_%(id).20s.%(ext)s"},
+                    "format": "bestaudio/best",
+                    "writethumbnail": False,
+                    "postprocessors": [
+                        {
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": "mp3",
+                            "preferredquality": "192",
+                        }
+                    ],
+                })
+                if progress_callback:
+                    def _hook(d):
+                        if d.get("status") == "downloading":
+                            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                            downloaded = d.get("downloaded_bytes") or 0
+                            speed = d.get("speed") or 0
+                            eta = d.get("eta") or 0
+                            percent = (downloaded / total * 100) if total > 0 else 0
+                            progress_callback({
+                                "percent": percent,
+                                "downloaded": downloaded,
+                                "total": total,
+                                "speed": speed,
+                                "eta": eta,
+                            })
+                    cur_opts["progress_hooks"] = [_hook]
+
+                try:
+                    with yt_dlp.YoutubeDL(cur_opts) as ydl:
+                        ydl.extract_info(yt_url, download=True)
+                    found = list(temp_dir.glob("*.mp3"))
+                    if found:
+                        mp3_path = found[0]
+                        dl_err = None
+                        break
+                except Exception as e:
+                    dl_err = e
+                    logger.debug("Spotify->YouTube yt-dlp audio attempt failed: %s", e)
+
+        if not mp3_path:
+            try:
+                cb = self._download_youtube_cobalt(yt_url, temp_dir, None, True, progress_callback)
+                if cb and cb.get("file_path") and Path(cb["file_path"]).exists():
+                    mp3_path = Path(cb["file_path"])
+            except Exception as e:
+                logger.debug("Spotify->Cobalt fallback failed: %s", e)
+
+        if not mp3_path:
+            try:
+                pt = self._download_youtube_pytubefix(yt_url, temp_dir, None, True, progress_callback)
+                if pt and pt.get("file_path") and Path(pt["file_path"]).exists():
+                    mp3_path = Path(pt["file_path"])
+            except Exception as e:
+                logger.debug("Spotify->pytubefix fallback failed: %s", e)
+
+        if not mp3_path or not mp3_path.exists():
+            raise DownloaderError(f"دانلود صوت آهنگ «{title}» از یوتیوب‌موزیک ناموفق بود: {dl_err or 'No audio stream'}")
+
+        # Prepare original Spotify cover art (full res for ID3 + 320px <200KB for Telegram)
+        full_cover, tg_thumb = self._prepare_audio_cover_art(cover_url, temp_dir, prefix="spotify_cover")
+
+        # Embed complete ID3v2.3 tags and original Spotify cover art
+        self._tag_mp3_file(
+            mp3_path=mp3_path,
+            title=title,
+            artist=artist,
+            album=album,
+            year=year,
+            cover_path=full_cover,
+            source_url=canonical_url,
+        )
+
+        # Clean final filename: "Artist - Title.mp3"
+        final_name = self._sanitize_audio_filename(artist, title, fallback=meta["track_id"])
+        final_path = temp_dir / final_name
+        if final_path != mp3_path:
+            try:
+                mp3_path.replace(final_path)
+                mp3_path = final_path
+            except Exception:
+                pass
+
+        filesize_mb = mp3_path.stat().st_size / (1024 * 1024)
+        if filesize_mb > self._get_effective_upload_limit_mb():
+            raise DownloaderError(
+                f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {self._get_effective_upload_limit_mb():.0f} MB limit)."
+            )
+
+        actual_duration = expected_dur or self._get_file_duration(mp3_path)
+
+        return {
+            "type": "audio",
+            "file_path": mp3_path,
+            "file_paths": [mp3_path],
+            "thumb_file": tg_thumb or full_cover,
+            "dir_path": temp_dir,
+            "title": title,
+            "uploader": artist,
+            "album": album,
+            "year": year,
+            "duration": actual_duration,
+            "thumbnail": cover_url,
+            "filesize_mb": filesize_mb,
+            "platform": "Spotify",
+        }
+
+    def _download_soundcloud(
+        self,
+        url: str,
+        temp_dir: Path,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Download SoundCloud tracks as 192 kbps MP3 with full ID3v2.3 tags and high-res artwork.
+        Supports shortened on.soundcloud.com / snd.sc links and Cobalt fallback.
+        """
+        resolved_url = resolve_soundcloud_url(url)
+        info: Dict[str, Any] = {}
+        mp3_path: Optional[Path] = None
+        last_err: Optional[Exception] = None
+
+        if yt_dlp:
+            ydl_opts = self._get_ydl_base_opts(use_cookies=False)
+            ydl_opts.update({
+                "paths": {"home": temp_dir.as_posix()},
+                "outtmpl": {"default": "sc_%(id).30s.%(ext)s"},
+                "format": "bestaudio/best",
+                "noplaylist": True,
+                "writethumbnail": False,
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "192",
+                    }
+                ],
+            })
+            if progress_callback:
+                def _hook(d):
+                    if d.get("status") == "downloading":
+                        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                        downloaded = d.get("downloaded_bytes") or 0
+                        speed = d.get("speed") or 0
+                        eta = d.get("eta") or 0
+                        percent = (downloaded / total * 100) if total > 0 else 0
+                        progress_callback({
+                            "percent": percent,
+                            "downloaded": downloaded,
+                            "total": total,
+                            "speed": speed,
+                            "eta": eta,
+                        })
+                ydl_opts["progress_hooks"] = [_hook]
+
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    extracted = ydl.extract_info(resolved_url, download=True)
+                    if isinstance(extracted, dict):
+                        if extracted.get("entries"):
+                            entries = [e for e in extracted["entries"] if e]
+                            info = entries[0] if entries else extracted
+                        else:
+                            info = extracted
+                found = list(temp_dir.glob("*.mp3"))
+                if found:
+                    mp3_path = found[0]
+            except Exception as e:
+                last_err = e
+                logger.warning("SoundCloud yt-dlp download failed (%s); trying Cobalt fallback...", e)
+
+        if not mp3_path:
+            try:
+                cb = self._download_youtube_cobalt(resolved_url, temp_dir, None, True, progress_callback)
+                if cb and cb.get("file_path") and Path(cb["file_path"]).exists():
+                    mp3_path = Path(cb["file_path"])
+                    info.setdefault("title", cb.get("title") or "SoundCloud Track")
+                    info.setdefault("uploader", "SoundCloud")
+            except Exception as e:
+                logger.debug("SoundCloud Cobalt fallback failed: %s", e)
+
+        if not mp3_path or not mp3_path.exists():
+            raise DownloaderError(f"دانلود از ساندکلود ناموفق بود: {last_err or 'Unable to extract audio stream'}")
+
+        title = (info.get("track") or info.get("title") or "SoundCloud Track").strip()
+        artist = (info.get("artist") or info.get("uploader") or info.get("creator") or "SoundCloud").strip()
+        album = (info.get("album") or "SoundCloud").strip()
+        upload_date = str(info.get("release_year") or info.get("upload_date") or "")
+        year = upload_date[:4] if len(upload_date) >= 4 else ""
+        duration = int(info.get("duration") or 0) or self._get_file_duration(mp3_path)
+
+        # Upgrade SoundCloud cover art to 500x500 HD if available
+        cover_url = (info.get("thumbnail") or "").strip()
+        if cover_url and "sndcdn.com" in cover_url:
+            cover_url = re.sub(r"-(?:large|t200x200|t300x300|badge|small|tiny)\.", "-t500x500.", cover_url)
+
+        full_cover, tg_thumb = self._prepare_audio_cover_art(cover_url, temp_dir, prefix="sc_cover")
+
+        # Embed full ID3v2.3 tags + cover art
+        self._tag_mp3_file(
+            mp3_path=mp3_path,
+            title=title,
+            artist=artist,
+            album=album,
+            year=year,
+            cover_path=full_cover,
+            source_url=resolved_url,
+        )
+
+        # Clean final filename: "Artist - Title.mp3"
+        final_name = self._sanitize_audio_filename(artist, title, fallback="soundcloud_track")
+        final_path = temp_dir / final_name
+        if final_path != mp3_path:
+            try:
+                mp3_path.replace(final_path)
+                mp3_path = final_path
+            except Exception:
+                pass
+
+        filesize_mb = mp3_path.stat().st_size / (1024 * 1024)
+        if filesize_mb > self._get_effective_upload_limit_mb():
+            raise DownloaderError(
+                f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {self._get_effective_upload_limit_mb():.0f} MB limit)."
+            )
+
+        return {
+            "type": "audio",
+            "file_path": mp3_path,
+            "file_paths": [mp3_path],
+            "thumb_file": tg_thumb or full_cover,
+            "dir_path": temp_dir,
+            "title": title,
+            "uploader": artist,
+            "album": album,
+            "year": year,
+            "duration": duration,
+            "thumbnail": cover_url,
+            "filesize_mb": filesize_mb,
+            "platform": "SoundCloud",
+        }
+
+    def _load_instagram_cookies_dict(self) -> Dict[str, str]:
+        """Extract Instagram cookies from config.COOKIES_FILE and env variables as a dict."""
+        cookies: Dict[str, str] = {}
+        try:
+            config.reload_cookies()
+        except Exception:
+            pass
+        cookie_file = getattr(config, "COOKIES_FILE", None)
+        if cookie_file and self._is_valid_cookie_file(cookie_file):
+            try:
+                cj = http.cookiejar.MozillaCookieJar(str(cookie_file))
+                cj.load(ignore_discard=True, ignore_expires=True)
+                for c in cj:
+                    if "instagram.com" in (c.domain or ""):
+                        cookies[c.name] = c.value
+            except Exception as e:
+                logger.debug("Could not load Instagram cookies from file: %s", e)
+        ig_sess = os.getenv("INSTAGRAM_SESSION_ID", "").strip()
+        if ig_sess and "sessionid" not in cookies:
+            cookies["sessionid"] = ig_sess
+        return cookies
+
+    def _download_instagram_stories(
+        self,
+        username: str,
+        temp_dir: Path,
+        max_items: int = 20,
+    ) -> Dict[str, Any]:
+        """
+        Download all active Instagram stories for a public account using:
+        1. Instaloader with the bot's configured Instagram cookies
+        2. Direct Instagram reels_media Web API with cookies
+        3. SaveInsta story resolver fallback (cookie-less for public accounts)
+        Returns a single grouped album (or single photo/video if only 1 story exists).
+        """
+        clean_user = (username or "").strip().lstrip("@")
+        if not clean_user:
+            raise DownloaderError("نام کاربری اینستاگرام معتبر نیست.")
+
+        ig_cookies = self._load_instagram_cookies_dict()
+        has_ig_auth = bool(ig_cookies.get("sessionid"))
+        downloaded_files: List[Path] = []
+        found_no_stories = False
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+        def _download_story_urls(items: List[Tuple[str, str]]) -> List[Path]:
+            """Concurrently download list of (media_kind, url) into temp_dir."""
+            if not items or not requests:
+                return []
+
+            def _dl_one(args):
+                idx, kind, m_url = args
+                ext = ".mp4" if kind == "video" else ".jpg"
+                dest = temp_dir / f"story_{clean_user}_{idx:02d}{ext}"
+                try:
+                    r = requests.get(m_url, headers=headers, stream=(kind == "video"), timeout=30)
+                    if r.status_code == 200:
+                        with open(dest, "wb") as f:
+                            for chunk in r.iter_content(STREAM_CHUNK_SIZE):
+                                if chunk:
+                                    f.write(chunk)
+                        if dest.exists() and dest.stat().st_size > 200:
+                            if kind == "video":
+                                return (idx, dest)
+                            valid_img = sanitize_image_file(dest)
+                            if valid_img:
+                                return (idx, valid_img)
+                except Exception as de:
+                    logger.debug("Story item %d download failed: %s", idx, de)
+                return (idx, None)
+
+            tasks = [(i, k, u) for i, (k, u) in enumerate(items[:max_items])]
+            results: List[Path] = []
+            with ThreadPoolExecutor(max_workers=min(len(tasks), 4)) as pool:
+                out = list(pool.map(_dl_one, tasks))
+                out.sort(key=lambda x: x[0])
+                for _, fp in out:
+                    if fp:
+                        results.append(fp)
+            return results
+
+        # Tier 1: Direct Instagram API with configured session cookies (fastest & cleanest)
+        if requests and has_ig_auth:
+            try:
+                sess = requests.Session()
+                for k, v in ig_cookies.items():
+                    sess.cookies.set(k, v, domain=".instagram.com")
+                api_headers = {
+                    **headers,
+                    "X-IG-App-ID": "936619743392459",
+                    "X-CSRFToken": ig_cookies.get("csrftoken", ""),
+                    "Referer": f"https://www.instagram.com/{clean_user}/",
+                }
+                r_prof = sess.get(
+                    f"https://www.instagram.com/api/v1/users/web_profile_info/?username={clean_user}",
+                    headers=api_headers,
+                    timeout=12,
+                )
+                if r_prof.status_code == 200:
+                    u_obj = (r_prof.json().get("data") or {}).get("user") or {}
+                    uid = u_obj.get("id")
+                    if uid:
+                        r_reel = sess.get(
+                            f"https://www.instagram.com/api/v1/feed/reels_media/?reel_ids={uid}",
+                            headers=api_headers,
+                            timeout=12,
+                        )
+                        if r_reel.status_code == 200:
+                            reels = r_reel.json().get("reels_media") or []
+                            if not reels and isinstance(r_reel.json().get("reels"), dict):
+                                reel_obj = r_reel.json()["reels"].get(str(uid))
+                                if reel_obj:
+                                    reels = [reel_obj]
+                            story_urls: List[Tuple[str, str]] = []
+                            for reel in reels:
+                                for item in (reel.get("items") or []):
+                                    v_vers = item.get("video_versions") or []
+                                    if v_vers and isinstance(v_vers, list) and v_vers[0].get("url"):
+                                        story_urls.append(("video", v_vers[0]["url"]))
+                                    else:
+                                        i_cands = (item.get("image_versions2") or {}).get("candidates") or []
+                                        if i_cands and isinstance(i_cands, list) and i_cands[0].get("url"):
+                                            story_urls.append(("photo", i_cands[0]["url"]))
+                            if story_urls:
+                                downloaded_files = _download_story_urls(story_urls)
+                            else:
+                                found_no_stories = True
+            except Exception as e:
+                logger.debug("Instagram reels_media API story fetch failed for @%s: %s", clean_user, e)
+
+        # Tier 2: Instaloader with injected cookies
+        if not downloaded_files and not found_no_stories and instaloader and has_ig_auth:
+            try:
+                L = instaloader.Instaloader(
+                    download_pictures=True,
+                    download_videos=True,
+                    download_video_thumbnails=False,
+                    save_metadata=False,
+                    compress_json=False,
+                    max_connection_attempts=2,
+                    dirname_pattern=str(temp_dir),
+                )
+                for k, v in ig_cookies.items():
+                    L.context._session.cookies.set(k, v, domain=".instagram.com")
+                profile = instaloader.Profile.from_username(L.context, clean_user)
+                story_urls_il: List[Tuple[str, str]] = []
+                for story in L.get_stories(userids=[profile.userid]):
+                    for item in story.get_items():
+                        if item.is_video and item.video_url:
+                            story_urls_il.append(("video", item.video_url))
+                        elif item.url:
+                            story_urls_il.append(("photo", item.url))
+                if story_urls_il:
+                    downloaded_files = _download_story_urls(story_urls_il)
+                else:
+                    found_no_stories = True
+            except Exception as e:
+                logger.debug("Instaloader story fetch failed for @%s: %s", clean_user, e)
+
+        # Tier 3: SaveInsta public story API fallback (works for public accounts without cookies)
+        if not downloaded_files and not found_no_stories and requests:
+            try:
+                si_headers = {
+                    **headers,
+                    "Referer": "https://saveinsta.to/en/instagram-story-download",
+                }
+                h_res = requests.get("https://saveinsta.to/en/instagram-story-download", headers=si_headers, timeout=10)
+                if h_res.status_code == 200:
+                    k_exp_m = re.search(r'k_exp\s*=\s*["\']([^"\']+)["\']', h_res.text)
+                    k_token_m = re.search(r'k_token\s*=\s*["\']([^"\']+)["\']', h_res.text)
+                    if k_exp_m and k_token_m:
+                        story_page_url = f"https://www.instagram.com/stories/{clean_user}/"
+                        v_res = requests.post(
+                            "https://saveinsta.to/api/userverify",
+                            data={"url": story_page_url},
+                            headers={**si_headers, "X-Requested-With": "XMLHttpRequest", "Origin": "https://saveinsta.to"},
+                            timeout=10,
+                        )
+                        cftoken = (v_res.json() if v_res.status_code == 200 else {}).get("token")
+                        if cftoken:
+                            s_res = requests.post(
+                                "https://saveinsta.to/api/ajaxSearch",
+                                data={
+                                    "q": story_page_url,
+                                    "t": "story",
+                                    "lang": "en",
+                                    "v": "v2",
+                                    "k_exp": k_exp_m.group(1),
+                                    "k_token": k_token_m.group(1),
+                                    "cftoken": cftoken,
+                                },
+                                headers={**si_headers, "X-Requested-With": "XMLHttpRequest", "Origin": "https://saveinsta.to"},
+                                timeout=18,
+                            )
+                            if s_res.status_code == 200:
+                                s_json = s_res.json()
+                                d_html = s_json.get("data", "") if s_json.get("status") == "ok" else ""
+                                if d_html:
+                                    li_items = re.findall(r'<li\b[^>]*>([\s\S]*?)</li>', d_html) or [d_html]
+                                    si_urls: List[Tuple[str, str]] = []
+                                    for li_block in li_items[:max_items]:
+                                        btn_matches = re.findall(
+                                            r'href=["\'](https://dl\.snapcdn\.app/saveinsta\?token=[^\s"\'<>]+)["\']',
+                                            li_block,
+                                        )
+                                        if not btn_matches:
+                                            continue
+                                        best_u = None
+                                        is_v = False
+                                        for b_url in btn_matches:
+                                            t_val = urllib.parse.parse_qs(urllib.parse.urlparse(b_url).query).get("token", [""])[0]
+                                            if t_val:
+                                                try:
+                                                    payload = t_val.split(".")[1]
+                                                    padded = payload + "=" * (-len(payload) % 4)
+                                                    d = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+                                                    direct = d.get("url", "")
+                                                    if ".mp4" in direct or "video" in direct:
+                                                        best_u = direct
+                                                        is_v = True
+                                                        break
+                                                    elif not best_u and direct:
+                                                        best_u = direct
+                                                except Exception:
+                                                    pass
+                                        if best_u:
+                                            si_urls.append(("video" if is_v else "photo", best_u))
+                                    if si_urls:
+                                        downloaded_files = _download_story_urls(si_urls)
+            except Exception as e:
+                logger.debug("SaveInsta story fallback failed for @%s: %s", clean_user, e)
+
+        if not downloaded_files:
+            if found_no_stories:
+                raise DownloaderError(f"هیچ استوری فعالی در حال حاضر برای @{clean_user} وجود ندارد.")
+            if not has_ig_auth:
+                raise DownloaderError(
+                    f"دریافت استوری‌های @{clean_user} بدون کوکی ممکن نشد. "
+                    "ادمین می‌تواند با ارسال فایل cookies.txt (یا /cookies) نشست اینستاگرام را فعال کند."
+                )
+            raise DownloaderError(
+                f"امکان دریافت استوری‌های @{clean_user} وجود نداشت. ممکن است پیج خصوصی باشد، استوری فعالی نداشته باشد، یا کوکی منقضی شده باشد."
+            )
+
+        total_mb = sum(f.stat().st_size for f in downloaded_files) / (1024 * 1024)
+        if len(downloaded_files) == 1:
+            target = downloaded_files[0]
+            is_vid = target.suffix.lower() in VIDEO_EXTS
+            thumb_file = self._extract_video_thumbnail(target, temp_dir) if is_vid else None
+            return {
+                "type": "video" if is_vid else "photo",
+                "file_path": target,
+                "file_paths": [target],
+                "dir_path": temp_dir,
+                "title": f"استوری @{clean_user}",
+                "uploader": clean_user,
+                "duration": self._get_file_duration(target) if is_vid else 0,
+                "thumbnail": None,
+                "thumb_file": thumb_file,
+                "filesize_mb": total_mb,
+                "platform": "Instagram",
+                "is_story": True,
+            }
+
+        return {
+            "type": "album",
+            "file_path": downloaded_files[0],
+            "file_paths": downloaded_files,
+            "dir_path": temp_dir,
+            "title": f"استوری‌های @{clean_user}",
+            "uploader": clean_user,
+            "duration": 0,
+            "thumbnail": None,
+            "filesize_mb": total_mb,
+            "platform": "Instagram",
+            "is_story": True,
+        }
+
+    async def download_instagram_stories(self, username: str) -> Dict[str, Any]:
+        """Download all active Instagram stories for a username asynchronously."""
+        temp_dir = Path(tempfile.mkdtemp(dir=str(self.download_dir)))
+        try:
+            return await asyncio.to_thread(self._download_instagram_stories, username, temp_dir)
+        except Exception:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+
+    def _extract_spotify_collection_tracks(self, url: str, max_items: int = 100) -> Dict[str, Any]:
+        """
+        Extract lightweight track metadata from a Spotify playlist or album without downloading any audio.
+        Uses Spotify Embed __NEXT_DATA__ JSON (zero API key required, up to 100 tracks).
+        """
+        if not requests:
+            raise DownloaderError("Network library unavailable.")
+        resolved = resolve_spotify_url(url)
+        info = extract_spotify_collection_info(resolved)
+        if not info:
+            raise DownloaderError("لینک پلی‌لیست یا آلبوم اسپاتیفای معتبر نیست.")
+        kind, cid = info
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+        col_title = f"Spotify {'Album' if kind == 'album' else 'Playlist'}"
+        col_author = "Spotify"
+        tracks: List[Dict[str, Any]] = []
+
+        # Tier 1: Spotify Embed page (__NEXT_DATA__ JSON)
+        try:
+            r = requests.get(f"https://open.spotify.com/embed/{kind}/{cid}", headers=headers, timeout=14)
+            if r.status_code == 200 and r.text:
+                m_nd = re.search(r'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.DOTALL)
+                if m_nd:
+                    nd = json.loads(m_nd.group(1))
+                    entity = (
+                        nd.get("props", {})
+                        .get("pageProps", {})
+                        .get("state", {})
+                        .get("data", {})
+                        .get("entity", {})
+                    )
+                    if isinstance(entity, dict) and entity:
+                        col_title = (entity.get("name") or entity.get("title") or col_title).strip()
+                        col_author = (entity.get("subtitle") or col_author).strip()
+                        raw_list = entity.get("trackList") or []
+                        for idx, item in enumerate(raw_list[:max_items], 1):
+                            if not isinstance(item, dict):
+                                continue
+                            uri = item.get("uri") or item.get("uid") or ""
+                            tid = extract_spotify_track_id(uri)
+                            if not tid and isinstance(uri, str) and len(uri) == 22 and uri.isalnum():
+                                tid = uri
+                            if not tid:
+                                continue
+                            t_title = (item.get("title") or item.get("name") or f"Track {idx}").strip()
+                            t_artist = (item.get("subtitle") or col_author or "").strip()
+                            dur_ms = item.get("duration") or 0
+                            dur_s = int(round(dur_ms / 1000.0)) if isinstance(dur_ms, (int, float)) and dur_ms > 1000 else int(dur_ms or 0)
+                            tracks.append({
+                                "index": idx,
+                                "title": t_title,
+                                "artist": t_artist,
+                                "duration": dur_s,
+                                "url": f"https://open.spotify.com/track/{tid}",
+                            })
+        except Exception as e:
+            logger.debug("Spotify embed collection parse failed for %s/%s: %s", kind, cid, e)
+
+        # Tier 2: Full page meta tags fallback (<meta name="music:song" content="...">)
+        if not tracks:
+            try:
+                r2 = requests.get(f"https://open.spotify.com/{kind}/{cid}", headers=headers, timeout=14)
+                if r2.status_code == 200 and r2.text and BeautifulSoup:
+                    soup = BeautifulSoup(r2.text, "html.parser")
+                    og_t = soup.find("meta", property="og:title")
+                    if og_t and og_t.get("content"):
+                        col_title = og_t["content"].strip()
+                    song_tags = soup.find_all("meta", attrs={"name": "music:song"})
+                    for idx, tag in enumerate(song_tags[:max_items], 1):
+                        s_url = (tag.get("content") or "").strip()
+                        tid = extract_spotify_track_id(s_url)
+                        if tid:
+                            tracks.append({
+                                "index": idx,
+                                "title": f"Track {idx}",
+                                "artist": col_author,
+                                "duration": 0,
+                                "url": f"https://open.spotify.com/track/{tid}",
+                            })
+            except Exception as e:
+                logger.debug("Spotify HTML collection fallback failed: %s", e)
+
+        if not tracks:
+            raise DownloaderError("هیچ آهنگی در این پلی‌لیست/آلبوم اسپاتیفای پیدا نشد. مطمئن شوید لینک عمومی است.")
+
+        return {
+            "platform": "Spotify",
+            "kind": kind,
+            "title": col_title,
+            "uploader": col_author,
+            "tracks": tracks,
+        }
+
+    def _extract_youtube_playlist_tracks(self, url: str, max_items: int = 80) -> Dict[str, Any]:
+        """Extract lightweight flat video list from a YouTube playlist without downloading media."""
+        if not yt_dlp:
+            raise DownloaderError("yt-dlp is unavailable.")
+
+        opts = self._get_ydl_base_opts(use_cookies=False, youtube_clients=["android_vr", "web"])
+        opts.update({
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "noplaylist": False,
+            "playlistend": max_items,
+            "quiet": True,
+        })
+
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+
+        if not isinstance(info, dict):
+            raise DownloaderError("امکان خواندن اطلاعات این پلی‌لیست یوتیوب وجود نداشت.")
+
+        pl_title = (info.get("title") or "YouTube Playlist").strip()
+        pl_uploader = (info.get("uploader") or info.get("channel") or "YouTube").strip()
+        entries = info.get("entries") or []
+        tracks: List[Dict[str, Any]] = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            vid_id = entry.get("id")
+            t_title = (entry.get("title") or "").strip()
+            if not vid_id or t_title in ("[Deleted video]", "[Private video]"):
+                continue
+            e_url = entry.get("url") or f"https://www.youtube.com/watch?v={vid_id}"
+            if not str(e_url).startswith("http"):
+                e_url = f"https://www.youtube.com/watch?v={vid_id}"
+            tracks.append({
+                "index": len(tracks) + 1,
+                "title": t_title or f"Video {len(tracks) + 1}",
+                "artist": (entry.get("channel") or entry.get("uploader") or pl_uploader).strip(),
+                "duration": int(entry.get("duration") or 0),
+                "url": e_url,
+            })
+            if len(tracks) >= max_items:
+                break
+
+        if not tracks:
+            raise DownloaderError("هیچ ویدیوی قابل دانلودی در این پلی‌لیست یوتیوب پیدا نشد.")
+
+        return {
+            "platform": "YouTube",
+            "kind": "playlist",
+            "title": pl_title,
+            "uploader": pl_uploader,
+            "tracks": tracks,
+        }
+
+    async def get_playlist_tracks(self, url: str, max_items: int = 80) -> Dict[str, Any]:
+        """Extract lightweight paginated track list for Spotify playlists/albums or YouTube playlists."""
+        if is_spotify_url(url):
+            resolved = await asyncio.to_thread(resolve_spotify_url, url)
+            if is_spotify_collection_url(resolved):
+                return await asyncio.to_thread(self._extract_spotify_collection_tracks, resolved, max_items)
+        if is_youtube_playlist_url(url):
+            return await asyncio.to_thread(self._extract_youtube_playlist_tracks, url, max_items)
+        raise DownloaderError("این لینک به عنوان پلی‌لیست یا آلبوم پشتیبانی‌شده شناسایی نشد.")
+
+    def _search_inline_tracks(self, query: str, limit: int = 6) -> List[Dict[str, Any]]:
+        """Fast lightweight YouTube Music / YouTube search for Telegram Inline Mode."""
+        if not yt_dlp or not query or len(query.strip()) < 2:
+            return []
+        q_clean = query.strip()
+        opts = self._get_ydl_base_opts(use_cookies=False, youtube_clients=["android_vr", "web"])
+        opts.update({
+            "extract_flat": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "quiet": True,
+            "socket_timeout": 8,
+        })
+        results: List[Dict[str, Any]] = []
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch{limit}:{q_clean}", download=False)
+            for entry in (info or {}).get("entries") or []:
+                if not isinstance(entry, dict):
+                    continue
+                vid_id = entry.get("id")
+                if not vid_id:
+                    continue
+                e_url = f"https://www.youtube.com/watch?v={vid_id}"
+                thumb = None
+                thumbs = entry.get("thumbnails") or []
+                if thumbs and isinstance(thumbs, list):
+                    thumb = thumbs[-1].get("url") or thumbs[0].get("url")
+                if not thumb:
+                    thumb = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+                results.append({
+                    "id": vid_id,
+                    "title": (entry.get("title") or "Track").strip(),
+                    "artist": (entry.get("channel") or entry.get("uploader") or "YouTube").strip(),
+                    "duration": int(entry.get("duration") or 0),
+                    "url": e_url,
+                    "thumbnail": thumb,
+                })
+        except Exception as e:
+            logger.debug("Inline search failed for '%s': %s", q_clean, e)
+        return results
+
+    async def search_inline_tracks(self, query: str, limit: int = 6) -> List[Dict[str, Any]]:
+        """Async wrapper for fast inline song/video search."""
+        return await asyncio.to_thread(self._search_inline_tracks, query, limit)
+
     async def download_media(
         self,
         url: str,
@@ -5618,7 +7140,14 @@ class MediaDownloader:
                 if img_res:
                     return img_res
 
-            # 0. Specialized GitHub Downloader (repositories as zip, releases, and raw assets)
+            # 0. Specialized Spotify & SoundCloud Audio Downloaders
+            if is_spotify_url(url):
+                return await asyncio.to_thread(self._download_spotify, url, temp_dir, progress_callback)
+
+            if is_soundcloud_url(url):
+                return await asyncio.to_thread(self._download_soundcloud, url, temp_dir, progress_callback)
+
+            # 0.5. Specialized GitHub Downloader (repositories as zip, releases, and raw assets)
             if is_github_url(url):
                 return await asyncio.to_thread(self._download_github, url, temp_dir, progress_callback)
 
@@ -5630,10 +7159,10 @@ class MediaDownloader:
             if is_diskwala_url(url):
                 return await asyncio.to_thread(self._download_diskwala, url, temp_dir, progress_callback)
 
-            # 3. Specialized Twitter / X Downloader (direct photo/video/album extraction)
+            # 3. Specialized Twitter / X Downloader (video, photo, album, text-only, quote & reply tweets)
             if is_twitter_url(url):
                 try:
-                    tw_res = await asyncio.to_thread(self._download_twitter, url, temp_dir)
+                    tw_res = await asyncio.to_thread(self._download_twitter, url, temp_dir, resolution)
                     if tw_res:
                         return tw_res
                 except Exception as e:
@@ -5647,6 +7176,12 @@ class MediaDownloader:
                         return tt_res
                 except Exception as e:
                     logger.warning(f"TikTok direct engine error, trying fallback: {e}")
+
+            # 4.9. Specialized Instagram Story Downloader
+            if is_instagram_story_url(url):
+                st_user = extract_instagram_story_username(url)
+                if st_user:
+                    return await asyncio.to_thread(self._download_instagram_stories, st_user, temp_dir)
 
             # 5. Specialized Instagram Downloader (photos, multi-image carousels, reels)
             if is_instagram_url(url):
@@ -5761,6 +7296,22 @@ class MediaDownloader:
             url = resolve_reddit_url(url)
 
         temp_dir = Path(tempfile.mkdtemp(dir=str(self.download_dir)))
+
+        # Specialized Spotify track downloader (metadata + YouTube Music + full ID3v2.3 & cover)
+        if is_spotify_url(url):
+            try:
+                return await asyncio.to_thread(self._download_spotify, url, temp_dir, progress_callback)
+            except Exception:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                raise
+
+        # Specialized SoundCloud track downloader (high-res cover + full ID3v2.3)
+        if is_soundcloud_url(url):
+            try:
+                return await asyncio.to_thread(self._download_soundcloud, url, temp_dir, progress_callback)
+            except Exception:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                raise
 
         # Specialized TikTok direct audio extraction (bypasses ISP blocks)
         if is_tiktok_url(url):

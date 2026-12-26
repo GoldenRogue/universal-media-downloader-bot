@@ -4,7 +4,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -57,6 +57,46 @@ def _init_db() -> None:
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
                     value TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS daily_usage (
+                    user_id INTEGER,
+                    usage_date TEXT,
+                    downloads INTEGER DEFAULT 0,
+                    mb_used REAL DEFAULT 0.0,
+                    PRIMARY KEY (user_id, usage_date)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS groups (
+                    chat_id INTEGER PRIMARY KEY,
+                    title TEXT,
+                    username TEXT,
+                    chat_type TEXT,
+                    is_enabled INTEGER DEFAULT 1,
+                    is_member INTEGER DEFAULT 1,
+                    added_at TEXT,
+                    last_active TEXT,
+                    downloads INTEGER DEFAULT 0
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS media_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    media_type TEXT,
+                    file_id TEXT,
+                    title TEXT,
+                    performer TEXT,
+                    duration INTEGER DEFAULT 0,
+                    platform TEXT,
+                    created_at TEXT
                 )
             """)
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -404,6 +444,449 @@ def format_public_dashboard() -> str:
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"👥 <b>کاربران ثبت‌شده:</b> <code>{total_users:,}</code>\n"
         f"📥 <b>دانلودهای انجام‌شده:</b> <code>{total_downloads:,}</code>\n"
-        "⚡ <b>پلتفرم‌ها:</b> اینستاگرام، یوتیوب، تیک‌تاک، پینترست، ردیت و صدها سایت دیگر\n\n"
+        "⚡ <b>پلتفرم‌ها:</b> اینستاگرام، یوتیوب، تیک‌تاک، اسپاتیفای، ساندکلود، پینترست، ردیت و صدها سایت دیگر\n\n"
         "💬 <i>ربات را با دوستانتان به اشتراک بگذارید یا به گروه‌ها اضافه کنید!</i>"
     )
+
+
+# ====================================================================
+# Dynamic Admin Settings (persisted in SQLite)
+# ====================================================================
+
+def get_setting(key: str, default: Any = None) -> Any:
+    """Read a dynamic bot setting from SQLite, returning default if unset."""
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT value FROM bot_settings WHERE key = ?", (key,))
+                row = cur.fetchone()
+                if row is None or row[0] is None:
+                    return default
+                return row[0]
+        except Exception:
+            return default
+
+
+def get_setting_int(key: str, default: int = 0) -> int:
+    val = get_setting(key, None)
+    if val is None or str(val).strip() == "":
+        return default
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
+
+
+def get_setting_float(key: str, default: float = 0.0) -> float:
+    val = get_setting(key, None)
+    if val is None or str(val).strip() == "":
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def get_setting_bool(key: str, default: bool = False) -> bool:
+    val = get_setting(key, None)
+    if val is None or str(val).strip() == "":
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def set_setting(key: str, value: Any) -> None:
+    """Persist a dynamic bot setting in SQLite."""
+    str_val = "1" if value is True else ("0" if value is False else str(value))
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO bot_settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, str_val),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+
+def get_all_settings() -> Dict[str, str]:
+    """Return all saved dynamic settings as a dict."""
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT key, value FROM bot_settings")
+                return {r[0]: r[1] for r in cur.fetchall()}
+        except Exception:
+            return {}
+
+
+# ====================================================================
+# Daily User Quotas (Downloads & Data MB)
+# ====================================================================
+
+def _today_utc_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def get_user_daily_usage(user_id: int) -> Tuple[int, float]:
+    """Return (downloads_today, mb_used_today) for a user."""
+    if not user_id:
+        return (0, 0.0)
+    today = _today_utc_str()
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT downloads, mb_used FROM daily_usage WHERE user_id = ? AND usage_date = ?",
+                    (user_id, today),
+                )
+                row = cur.fetchone()
+                if row:
+                    return (int(row[0] or 0), float(row[1] or 0.0))
+        except Exception:
+            pass
+    return (0, 0.0)
+
+
+def record_user_daily_usage(user_id: int, mb_used: float = 0.0) -> None:
+    """Increment today's download count and bandwidth MB for a user."""
+    if not user_id:
+        return
+    today = _today_utc_str()
+    mb_val = max(0.0, float(mb_used or 0.0))
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO daily_usage (user_id, usage_date, downloads, mb_used)
+                    VALUES (?, ?, 1, ?)
+                    ON CONFLICT(user_id, usage_date) DO UPDATE SET
+                        downloads = daily_usage.downloads + 1,
+                        mb_used = daily_usage.mb_used + excluded.mb_used
+                    """,
+                    (user_id, today, mb_val),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+
+def check_user_quota(user_id: int, is_admin: bool = False) -> Tuple[bool, str]:
+    """
+    Check if a user is within admin-configured daily download count and MB quotas.
+    Returns (allowed: bool, persian_error_message: str).
+    """
+    if is_admin or not user_id:
+        return (True, "")
+
+    dl_limit = get_setting_int("daily_download_limit", 0)
+    mb_limit = get_setting_float("daily_mb_limit", 0.0)
+    if dl_limit <= 0 and mb_limit <= 0:
+        return (True, "")
+
+    dls_today, mb_today = get_user_daily_usage(user_id)
+    if dl_limit > 0 and dls_today >= dl_limit:
+        return (
+            False,
+            f"⛔ <b>سقف دانلود روزانه شما پر شده است</b> ({dls_today}/{dl_limit} دانلود امروز).\n"
+            f"💡 سهمیه روزانه فردا (ساعت 00:00 UTC) مجدداً ریست می‌شود.",
+        )
+    if mb_limit > 0 and mb_today >= mb_limit:
+        return (
+            False,
+            f"⛔ <b>سهمیه حجم روزانه شما پر شده است</b> ({mb_today:.1f} / {mb_limit:.0f} MB امروز).\n"
+            f"💡 سهمیه روزانه فردا مجدداً ریست می‌شود.",
+        )
+    return (True, "")
+
+
+# ====================================================================
+# Group Management (Track, List, Enable / Disable Groups)
+# ====================================================================
+
+def track_group(
+    chat_id: int,
+    title: str = "",
+    username: str = "",
+    chat_type: str = "group",
+    is_member: Optional[bool] = True,
+) -> None:
+    """Record or update a Telegram group/supergroup in SQLite."""
+    if not chat_id or chat_id > 0:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    clean_title = (title or f"Group {chat_id}").strip()
+    clean_uname = (username or "").strip().lstrip("@")
+    member_val = 1 if (is_member is None or is_member) else 0
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO groups (chat_id, title, username, chat_type, is_enabled, is_member, added_at, last_active, downloads)
+                    VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE groups.title END,
+                        username = CASE WHEN excluded.username != '' THEN excluded.username ELSE groups.username END,
+                        chat_type = excluded.chat_type,
+                        is_member = CASE WHEN ? IS NOT NULL THEN excluded.is_member ELSE groups.is_member END,
+                        last_active = excluded.last_active
+                    """,
+                    (chat_id, clean_title, clean_uname, chat_type or "group", member_val, now_iso, now_iso, is_member),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+
+def track_group_download(chat_id: int) -> None:
+    """Increment download counter for a group."""
+    if not chat_id or chat_id > 0:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                conn.execute(
+                    "UPDATE groups SET downloads = downloads + 1, last_active = ? WHERE chat_id = ?",
+                    (now_iso, chat_id),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+
+def mark_group_left(chat_id: int) -> None:
+    """Mark that the bot was removed from or left a group."""
+    if not chat_id or chat_id > 0:
+        return
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                conn.execute("UPDATE groups SET is_member = 0 WHERE chat_id = ?", (chat_id,))
+                conn.commit()
+        except Exception:
+            pass
+
+
+def is_group_enabled(chat_id: int) -> bool:
+    """Return True if the group is enabled (defaults to True for newly joined groups)."""
+    if not chat_id or chat_id > 0:
+        return True
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT is_enabled FROM groups WHERE chat_id = ?", (chat_id,))
+                row = cur.fetchone()
+                if row is None:
+                    return True
+                return bool(row[0])
+        except Exception:
+            return True
+
+
+def set_group_enabled(chat_id: int, enabled: bool) -> bool:
+    """Enable or disable bot processing in a specific group."""
+    if not chat_id or chat_id > 0:
+        return False
+    val = 1 if enabled else 0
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.execute("UPDATE groups SET is_enabled = ? WHERE chat_id = ?", (val, chat_id))
+                conn.commit()
+                return cur.rowcount > 0
+        except Exception:
+            return False
+
+
+def toggle_group_enabled(chat_id: int) -> Optional[bool]:
+    """Toggle a group's enabled status and return the new boolean state."""
+    if not chat_id or chat_id > 0:
+        return None
+    new_state = not is_group_enabled(chat_id)
+    if set_group_enabled(chat_id, new_state):
+        return new_state
+    return None
+
+
+def get_groups(only_member: bool = True) -> List[Dict[str, Any]]:
+    """Return all tracked groups ordered by most recently active."""
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.cursor()
+                if only_member:
+                    cur.execute(
+                        "SELECT chat_id, title, username, chat_type, is_enabled, is_member, added_at, last_active, downloads "
+                        "FROM groups WHERE is_member = 1 ORDER BY last_active DESC"
+                    )
+                else:
+                    cur.execute(
+                        "SELECT chat_id, title, username, chat_type, is_enabled, is_member, added_at, last_active, downloads "
+                        "FROM groups ORDER BY is_member DESC, last_active DESC"
+                    )
+                return [
+                    {
+                        "chat_id": r[0],
+                        "title": r[1] or f"Group {r[0]}",
+                        "username": r[2] or "",
+                        "chat_type": r[3] or "group",
+                        "is_enabled": bool(r[4]),
+                        "is_member": bool(r[5]),
+                        "added_at": r[6] or "",
+                        "last_active": r[7] or "",
+                        "downloads": int(r[8] or 0),
+                    }
+                    for r in cur.fetchall()
+                ]
+        except Exception:
+            return []
+
+
+def get_group(chat_id: int) -> Optional[Dict[str, Any]]:
+    """Return metadata dict for a single group by chat_id."""
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT chat_id, title, username, chat_type, is_enabled, is_member, added_at, last_active, downloads "
+                    "FROM groups WHERE chat_id = ?",
+                    (chat_id,),
+                )
+                r = cur.fetchone()
+                if not r:
+                    return None
+                return {
+                    "chat_id": r[0],
+                    "title": r[1] or f"Group {r[0]}",
+                    "username": r[2] or "",
+                    "chat_type": r[3] or "group",
+                    "is_enabled": bool(r[4]),
+                    "is_member": bool(r[5]),
+                    "added_at": r[6] or "",
+                    "last_active": r[7] or "",
+                    "downloads": int(r[8] or 0),
+                }
+        except Exception:
+            return None
+
+
+# ====================================================================
+# Telegram file_id Cache (Powers Instant Inline Mode & Zero-Disk Repeats)
+# ====================================================================
+
+def save_media_cache(
+    cache_key: str,
+    media_type: str,
+    file_id: str,
+    title: str = "",
+    performer: str = "",
+    duration: int = 0,
+    platform: str = "",
+) -> None:
+    """Cache a Telegram file_id for instant reuse in Inline Mode or repeat downloads."""
+    if not cache_key or not file_id:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO media_cache (cache_key, media_type, file_id, title, performer, duration, platform, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cache_key) DO UPDATE SET
+                        media_type = excluded.media_type,
+                        file_id = excluded.file_id,
+                        title = excluded.title,
+                        performer = excluded.performer,
+                        duration = excluded.duration,
+                        platform = excluded.platform,
+                        created_at = excluded.created_at
+                    """,
+                    (
+                        cache_key.strip()[:300],
+                        media_type,
+                        file_id,
+                        (title or "")[:200],
+                        (performer or "")[:120],
+                        int(duration or 0),
+                        (platform or "")[:50],
+                        now_iso,
+                    ),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+
+def get_media_cache(cache_key: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a cached Telegram file_id entry by exact key."""
+    if not cache_key:
+        return None
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT cache_key, media_type, file_id, title, performer, duration, platform, created_at "
+                    "FROM media_cache WHERE cache_key = ?",
+                    (cache_key.strip()[:300],),
+                )
+                r = cur.fetchone()
+                if not r:
+                    return None
+                return {
+                    "cache_key": r[0],
+                    "media_type": r[1],
+                    "file_id": r[2],
+                    "title": r[3] or "",
+                    "performer": r[4] or "",
+                    "duration": int(r[5] or 0),
+                    "platform": r[6] or "",
+                    "created_at": r[7] or "",
+                }
+        except Exception:
+            return None
+
+
+def search_media_cache(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    """Search cached media titles/performers for instant inline results."""
+    q = (query or "").strip()
+    if len(q) < 2:
+        return []
+    like_pat = f"%{q}%"
+    with _lock:
+        try:
+            with _get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT cache_key, media_type, file_id, title, performer, duration, platform, created_at "
+                    "FROM media_cache WHERE title LIKE ? OR performer LIKE ? ORDER BY created_at DESC LIMIT ?",
+                    (like_pat, like_pat, int(limit)),
+                )
+                return [
+                    {
+                        "cache_key": r[0],
+                        "media_type": r[1],
+                        "file_id": r[2],
+                        "title": r[3] or "",
+                        "performer": r[4] or "",
+                        "duration": int(r[5] or 0),
+                        "platform": r[6] or "",
+                        "created_at": r[7] or "",
+                    }
+                    for r in cur.fetchall()
+                ]
+        except Exception:
+            return []

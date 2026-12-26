@@ -1,17 +1,34 @@
+## [3.2.0] - 2026-12-25
+### Added
+- **Inline Mode (`@BotUsername <song or link>`):** Search songs or paste links directly in any Telegram chat/group without adding the bot, backed by SQLite `media_cache` (`file_id` instant delivery), live in-place `edit_message_media` replacement, and `/start dl_<token>` deep-links.
+- **Instagram Story Downloader (`/story <username>`):** Supports `/story username`, `@username`, and direct `instagram.com/stories/...` URLs using the bot's cookie system (`reels_media` API + `instaloader` + SaveInsta fallback), delivering all active stories in grouped album batches.
+- **Smart Paginated Playlists & Albums (Spotify & YouTube):** Extracts lightweight track metadata (zero media download) for Spotify `/playlist/` & `/album/` and YouTube `/playlist?list=` links, showing paginated inline keyboards (8 tracks/page) for on-demand single-track downloads.
+- **Admin Settings & Group Management Panel (`/panel` / `/settings`):** Live Telegram controls (persisted in SQLite `bot.db`) for daily download count limits, daily MB quotas, max file size cap, cooldown seconds, concurrent download count, Inline Mode toggle, Maintenance Mode toggle, and a paginated list of all groups the bot is in with 1-click enable/disable toggles.
+
+## [3.1.0] - 2026-12-25
+### Added
+- **Spotify Track Downloader:** Reads track title, artist(s), album, year, duration, and original cover art directly from Spotify (3-tier parser: Embed `__NEXT_DATA__`, OpenGraph, and oEmbed without API keys), matches the official audio on YouTube Music using Topic-channel and duration scoring, downloads 192 kbps MP3, and embeds complete **ID3v2.3** tags + front cover artwork.
+- **SoundCloud Track Downloader:** Supports direct and shortened (`on.soundcloud.com`, `snd.sc`) links, downloads 192 kbps MP3 (with Cobalt fallback), upgrades artwork to 500x500 HD, and embeds complete **ID3v2.3** tags + Telegram-safe `320x320` (<200 KB) thumbnails.
+- **Direct Audio Routing in `bot.py`:** Added `Spotify` and `SoundCloud` to `DIRECT_PLATFORMS`, routed audio links straight to `send_audio` with Artist/Album/Year Persian captions, and added `elif media_type == "audio":` handling inside `action == "media"`.
+
 ## [3.0.0] - 2026-12-25
 ### Added
-- **MTProto Hybrid Uploader (Telethon):** Single-part uploads up to **2,000 MB (2 GB)** for videos, audio, and documents using `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` with live upload progress and `MemorySession` (zero SQLite disk lock).
-- **True Concurrent Updates:** Enabled `concurrent_updates(True)` in `python-telegram-bot` so multiple downloads run simultaneously (up to `MAX_CONCURRENT_DOWNLOADS`) while commands (`/ping`, `/stop`, cancel buttons) stay responsive.
-- **TikTok Photo Carousels:** Full support for downloading TikTok `/photo/` slideshows as a single grouped Telegram album with collapsible captions.
-
-### Fixed
-- Fixed TikTok `/photo/` post URLs being misclassified as profile picture links in `parse_profile_input`.
-- Fixed album delivery fallback so multi-photo posts stay grouped in a single album message.
-- Updated `config.py`, `analytics.py`, `.env.example`, `Dockerfile`, and `render.yaml` for Altare.gg / low-disk container environments and full Persian UI consistency.
+- **MTProto Hybrid Uploader (Telethon):** Single-part uploads up to **2,000 MB (2 GB)** using `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`.
+- **True Concurrent Updates:** Enabled `concurrent_updates(True)` for simultaneous downloads and responsive commands.
+- **TikTok Photo Carousels:** Single grouped Telegram album delivery and fixed `/photo/` URL classification.
 
 ---
 
 # Changelog
+
+## [3.3.0] - 2026-12-25
+### Added
+- **Full X (Twitter) Downloader Engine**: Supports videos, GIFs, single photos, multi-photo albums (up to 20), and text-only tweets.
+- **Quote-Tweet (ری‌کوت) Rich Cards**: Displays the quoting tweet on top and the original quoted tweet inside a clean Telegram `<blockquote>` card below, including media for both tweets.
+- **Reply-Tweet (ریپلای) Thread Cards**: Automatically fetches the parent tweet, places it on top with a visual arrow (`⬇️`) separator, and renders the reply tweet inside a `<blockquote>` card below.
+- **Twitter Video HD Quality Switcher**: Inline `🎬 کیفیت دیگر (HD)` and `🎵 استخراج MP3` buttons on Twitter videos.
+- **20-Photo Limit Bypass**: Albums with 11–20 photos across Twitter, Instagram, TikTok, and Reddit automatically send photos 1–10 first and chain photos 11–20 directly beneath via `ReplyParameters` with a quoted continuation caption.
+- **Visual Polish & Premium Custom Emoji System**: Added `UI_ICONS` / `ui_icon()` / `strip_tg_emojis()` with zero-failure automatic fallback and a live toggle in `/panel`.
 
 All notable changes to this project are documented here.
 

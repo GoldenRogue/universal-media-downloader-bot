@@ -15,8 +15,15 @@ from telegram import (
     Update,
     InputMediaPhoto,
     InputMediaVideo,
+    InputMediaAudio,
+    ReplyParameters,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InlineQueryResultCachedAudio,
+    InlineQueryResultCachedVideo,
+    InlineQueryResultCachedPhoto,
+    InputTextMessageContent,
     BotCommand,
 )
 from telegram.constants import ChatAction, ParseMode
@@ -25,6 +32,9 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
+    InlineQueryHandler,
+    ChosenInlineResultHandler,
+    ChatMemberHandler,
     ContextTypes,
     filters,
 )
@@ -70,6 +80,12 @@ from downloader import (
     parse_profile_input,
     is_profile_url,
     is_twitter_url,
+    is_spotify_url,
+    resolve_spotify_url,
+    is_spotify_collection_url,
+    is_youtube_playlist_url,
+    is_instagram_story_url,
+    extract_instagram_story_username,
     render_progress_bar,
     DownloaderError,
     VIDEO_EXTS,
@@ -91,13 +107,94 @@ logger = logging.getLogger(__name__)
 # Initialize Downloader
 downloader = MediaDownloader()
 
-# Concurrency limiter to protect host from CPU/memory exhaustion
+# Concurrency limiter defaults (overridable live by admin via /panel)
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "1"))
 download_semaphore: Optional[asyncio.Semaphore] = None
+_semaphore_limit: int = MAX_CONCURRENT_DOWNLOADS
 
-# Anti-spam per-user cooldown (in seconds)
+# Anti-spam per-user cooldown default (overridable live by admin via /panel)
 USER_COOLDOWN_SECONDS = int(os.getenv("USER_COOLDOWN_SECONDS", "12"))
 user_last_request: Dict[int, float] = {}
+
+# Optional hidden staging chat ID for Inline Mode uploads (falls back to user's DM if unset)
+CACHE_CHAT_ID = os.getenv("CACHE_CHAT_ID", "").strip()
+
+# Active sessions for quick actions, playlists, inline mode, and admin custom setting input
+url_sessions: Dict[str, Dict[str, Any]] = {}
+playlist_sessions: Dict[str, Dict[str, Any]] = {}
+inline_sessions: Dict[str, Dict[str, Any]] = {}
+inline_inflight: set = set()
+admin_pending_input: Dict[int, str] = {}
+
+
+def get_max_concurrent_downloads() -> int:
+    val = analytics.get_setting_int("max_concurrent_downloads", MAX_CONCURRENT_DOWNLOADS)
+    return max(1, min(10, val))
+
+
+def get_user_cooldown_seconds() -> int:
+    val = analytics.get_setting_int("user_cooldown_seconds", USER_COOLDOWN_SECONDS)
+    return max(0, min(600, val))
+
+
+def is_inline_mode_enabled() -> bool:
+    return analytics.get_setting_bool("inline_enabled", True)
+
+
+def is_maintenance_mode() -> bool:
+    return analytics.get_setting_bool("maintenance_mode", False)
+
+
+def is_premium_emojis_enabled() -> bool:
+    default_on = os.getenv("ENABLE_PREMIUM_EMOJIS", "true").strip().lower() not in ("0", "false", "no")
+    return analytics.get_setting_bool("premium_emojis", default_on)
+
+
+# Curated visual icon system: supports Telegram Premium Custom Emojis (<tg-emoji>)
+# when configured & enabled, with automatic zero-failure Unicode fallback.
+UI_ICONS = {
+    "x":         (os.getenv("CUSTOM_EMOJI_X", "").strip(),         "𝕏"),
+    "user":      (os.getenv("CUSTOM_EMOJI_USER", "").strip(),      "👤"),
+    "bot":       (os.getenv("CUSTOM_EMOJI_BOT", "").strip(),       "✈️"),
+    "video":     (os.getenv("CUSTOM_EMOJI_VIDEO", "").strip(),     "🎬"),
+    "music":     (os.getenv("CUSTOM_EMOJI_MUSIC", "").strip(),     "🎵"),
+    "photo":     (os.getenv("CUSTOM_EMOJI_PHOTO", "").strip(),     "📸"),
+    "arrow":     (os.getenv("CUSTOM_EMOJI_ARROW", "").strip(),     "⬇️"),
+    "hd":        (os.getenv("CUSTOM_EMOJI_HD", "").strip(),        "💎"),
+    "sparkle":   (os.getenv("CUSTOM_EMOJI_SPARKLE", "").strip(),   "✨"),
+    "settings":  (os.getenv("CUSTOM_EMOJI_SETTINGS", "").strip(),  "⚙️"),
+    "check":     (os.getenv("CUSTOM_EMOJI_CHECK", "").strip(),     "✅"),
+    "bolt":      (os.getenv("CUSTOM_EMOJI_BOLT", "").strip(),      "⚡"),
+}
+
+_TG_EMOJI_RE = None
+
+
+def ui_icon(key: str) -> str:
+    """Return a Telegram Premium <tg-emoji> tag if configured and enabled, else crisp Unicode symbol."""
+    eid, fallback = UI_ICONS.get(key, ("", "•"))
+    if eid and eid.isdigit() and is_premium_emojis_enabled():
+        return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
+    return fallback
+
+
+def strip_tg_emojis(text: str) -> str:
+    """Gracefully strip <tg-emoji> tags to their Unicode fallbacks if Bot API rejects custom emojis."""
+    global _TG_EMOJI_RE
+    if not text or "<tg-emoji" not in text:
+        return text
+    if _TG_EMOJI_RE is None:
+        import re as _re
+        _TG_EMOJI_RE = _re.compile(r'<tg-emoji[^>]*>(.*?)</tg-emoji>', _re.DOTALL)
+    return _TG_EMOJI_RE.sub(r"\1", text)
+
+
+def format_bot_signature(context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Return sleek bottom bot signature like '✈️ @BotUsername'."""
+    uname = getattr(context.bot, "username", None) if context and context.bot else None
+    if uname:
+        return f"{ui_icon('bot')} @{html.escape(uname)}"
+    return f"{ui_icon('bot')} <b>Media Downloader</b>"
 
 
 def is_bot_admin(user) -> bool:
@@ -112,17 +209,17 @@ def is_bot_admin(user) -> bool:
 
 def check_user_cooldown(user) -> int:
     """Return remaining cooldown seconds for non-admin users, or 0 if allowed."""
-    if not user or USER_COOLDOWN_SECONDS <= 0 or is_bot_admin(user):
+    cooldown = get_user_cooldown_seconds()
+    if not user or cooldown <= 0 or is_bot_admin(user):
         return 0
     now = time.time()
     last = user_last_request.get(user.id, 0.0)
     elapsed = now - last
-    if elapsed < USER_COOLDOWN_SECONDS:
-        return max(1, int(round(USER_COOLDOWN_SECONDS - elapsed)))
+    if elapsed < cooldown:
+        return max(1, int(round(cooldown - elapsed)))
     user_last_request[user.id] = now
-    # Periodic cleanup of old cooldown entries
     if len(user_last_request) > 1000:
-        cutoff = now - (USER_COOLDOWN_SECONDS * 2)
+        cutoff = now - (cooldown * 2)
         stale = [uid for uid, ts in user_last_request.items() if ts < cutoff]
         for uid in stale:
             user_last_request.pop(uid, None)
@@ -130,23 +227,22 @@ def check_user_cooldown(user) -> int:
 
 
 def get_download_semaphore() -> asyncio.Semaphore:
-    """Lazy initialize download semaphore on active event loop."""
-    global download_semaphore
-    if download_semaphore is None:
-        download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+    """Lazy initialize or resize download semaphore according to admin settings."""
+    global download_semaphore, _semaphore_limit
+    desired = get_max_concurrent_downloads()
+    if download_semaphore is None or _semaphore_limit != desired:
+        _semaphore_limit = desired
+        download_semaphore = asyncio.Semaphore(desired)
     return download_semaphore
 
 
-# Active URL sessions for quick actions
-url_sessions: Dict[str, Dict[str, Any]] = {}
-
-
 def cleanup_expired_sessions() -> None:
-    """Purge sessions, completed tasks, and old cooldown records to keep RAM low."""
+    """Purge expired URL, playlist, and inline sessions to keep RAM low."""
     now = time.time()
-    expired = [sid for sid, data in url_sessions.items() if now - data.get("time", 0) > 1800]
-    for sid in expired:
-        url_sessions.pop(sid, None)
+    for store, ttl in ((url_sessions, 1800), (playlist_sessions, 1800), (inline_sessions, 3600)):
+        expired = [sid for sid, data in store.items() if now - data.get("time", 0) > ttl]
+        for sid in expired:
+            store.pop(sid, None)
 
     done_tids = [
         tid for tid, info in active_download_tasks.items()
@@ -155,16 +251,17 @@ def cleanup_expired_sessions() -> None:
     for tid in done_tids:
         active_download_tasks.pop(tid, None)
 
+    cooldown = get_user_cooldown_seconds()
     stale_users = [
         uid for uid, ts in user_last_request.items()
-        if now - ts > max(300, USER_COOLDOWN_SECONDS * 10)
+        if now - ts > max(300, cooldown * 10)
     ]
     for uid in stale_users:
         user_last_request.pop(uid, None)
 
 
 # Platforms that proceed directly without Yes/No confirmation
-DIRECT_PLATFORMS = {"Instagram", "TikTok", "YouTube", "Pinterest", "Reddit"}
+DIRECT_PLATFORMS = {"Instagram", "TikTok", "YouTube", "Pinterest", "Reddit", "Spotify", "SoundCloud", "X (Twitter)"}
 
 # Auto-cancel timeout (seconds) when reaching/resolving a YouTube link
 YOUTUBE_LINK_TIMEOUT = int(os.getenv("YOUTUBE_LINK_TIMEOUT", "100"))
@@ -336,14 +433,41 @@ async def require_channel_membership(update: Update, context: ContextTypes.DEFAU
 
 
 async def check_user_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Authorize user, verify channel membership, and record user activity immediately."""
+    """Authorize user, enforce group enabled state, maintenance mode, and channel membership."""
     user = update.effective_user
     if not user:
         return False
 
+    is_adm = is_bot_admin(user)
     analytics.track_user(user.id, user.username, user.first_name)
 
-    if not config.is_user_allowed(user.id) and not is_bot_admin(user):
+    # Track group membership and enforce admin group toggle
+    chat = update.effective_chat
+    if chat and chat.type in ("group", "supergroup"):
+        analytics.track_group(
+            chat.id,
+            title=getattr(chat, "title", "") or "",
+            username=getattr(chat, "username", "") or "",
+            chat_type=chat.type,
+            is_member=True,
+        )
+        if not is_adm and not analytics.is_group_enabled(chat.id):
+            return False
+
+    if is_maintenance_mode() and not is_adm:
+        if update.callback_query:
+            try:
+                await update.callback_query.answer("🛠️ ربات موقتاً در حالت تعمیرات است.", show_alert=True)
+            except Exception:
+                pass
+        elif update.effective_message and (not chat or chat.type == "private"):
+            await update.effective_message.reply_text(
+                "🛠️ <b>ربات موقتاً در حالت تعمیرات است.</b>\nلطفاً کمی بعد دوباره امتحان کنید.",
+                parse_mode=ParseMode.HTML,
+            )
+        return False
+
+    if not config.is_user_allowed(user.id) and not is_adm:
         if update.effective_message:
             await update.effective_message.reply_text(
                 f"⛔ <b>دسترسی مجاز نیست</b>\n"
@@ -356,12 +480,63 @@ async def check_user_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     return await require_channel_membership(update, context)
 
 
+async def check_user_download_quota(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Verify user has remaining daily download count and MB quota."""
+    user = update.effective_user
+    if not user:
+        return False
+    allowed, reason = analytics.check_user_quota(user.id, is_admin=is_bot_admin(user))
+    if not allowed:
+        if update.callback_query:
+            try:
+                await update.callback_query.answer("⛔ سهمیه روزانه شما تکمیل شده است.", show_alert=True)
+            except Exception:
+                pass
+        if update.effective_message:
+            await update.effective_message.reply_text(reason, parse_mode=ParseMode.HTML)
+        return False
+    return True
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start command with Persian greeting and quick buttons."""
+    """Handle /start command (including inline deep-links /start dl_<token>)."""
     if not await check_user_auth(update, context):
         return
 
     user = update.effective_user
+    # Handle deep-link from Inline Mode: /start dl_<token>
+    if context.args and context.args[0].startswith("dl_"):
+        token = context.args[0][3:]
+        il_sess = inline_sessions.get(token)
+        if il_sess:
+            if not await check_user_download_quota(update, context):
+                return
+            t_url = il_sess["url"]
+            t_plat = il_sess.get("platform") or detect_platform(t_url)
+            t_action = il_sess.get("action") or "audio"
+            t_res = il_sess.get("resolution")
+            status_msg = await update.effective_message.reply_text(
+                f"⚡ <b>در حال دریافت از {html.escape(t_plat)}...</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            await execute_download(
+                chat_id=update.effective_chat.id,
+                status_msg=status_msg,
+                target_url=t_url,
+                platform=t_plat,
+                action=t_action,
+                context=context,
+                resolution=t_res,
+                owner_id=user.id,
+                chat_username=getattr(user, "username", None),
+            )
+            return
+        await update.effective_message.reply_text(
+            "⚠️ <i>مهلت این لینک Inline تمام شده است. لطفاً دوباره جستجو یا لینک را ارسال کنید.</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     bot_username = context.bot.username if (context.bot and context.bot.username) else ""
     add_group_url = f"https://t.me/{bot_username}?startgroup=true" if bot_username else None
 
@@ -369,13 +544,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"👋 <b>سلام {html.escape(user.first_name)}!</b>\n\n"
         f"به ربات <b>دانلودر همه‌کاره مدیا</b> خوش آمدید 📥\n"
         f"دانلود ویدیو، عکس، آلبوم و صوت با کیفیت اصلی از "
-        f"<b>اینستاگرام، یوتیوب، تیک‌تاک، پینترست، ردیت</b> و صدها سایت دیگر.\n\n"
+        f"<b>توییتر (X)، اینستاگرام، یوتیوب، تیک‌تاک، اسپاتیفای، ساندکلود، پینترست، ردیت</b> و صدها سایت دیگر.\n\n"
         f"👥 <b>قابل استفاده در گروه‌ها:</b>\n"
         f"ربات را به گروه اضافه کنید تا هر لینکی که اعضا می‌فرستند به صورت خودکار دانلود و ارسال شود.\n\n"
         f"📌 <b>دستورات سریع:</b>\n"
         f"• <b>ارسال لینک</b> — دانلود خودکار (برای یوتیوب همراه با انتخاب کیفیت 480p / 720p / 1080p)\n"
         f"• <code>/mp3 &lt;لینک&gt;</code> — استخراج فایل صوتی MP3 با کاور\n"
+        f"• <code>/story &lt;یوزرنیم&gt;</code> — دانلود استوری‌های اینستاگرام در یک آلبوم\n"
         f"• <code>/pfp &lt;یوزرنیم یا لینک&gt;</code> — دانلود عکس پروفایل با کیفیت HD\n"
+        f"• <b>حالت Inline:</b> در هر چتی <code>@{html.escape(bot_username or 'Bot')} اسم آهنگ یا لینک</code> بنویسید\n"
         f"• <code>/stop</code> — توقف دانلودهای فعال\n"
         f"• <code>/ping</code> — بررسی وضعیت و پینگ سرور\n"
         f"• <code>/help</code> — راهنمای کامل\n\n"
@@ -413,6 +590,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if is_adm:
         admin_section = (
             "\n👑 <b>دستورات ادمین:</b>\n"
+            "• <code>/panel</code> — پنل تنظیمات محدودیت‌ها و مدیریت گروه‌ها\n"
             "• <code>/cookies</code> — وضعیت کوکی‌ها و تنظیمات\n"
             "• <code>/clean</code> — پاکسازی فایل‌های موقت\n"
             "• <code>/stats</code> — آمار کامل کاربران و دانلودها\n"
@@ -516,11 +694,17 @@ def get_changelog_text() -> str:
     return (
         f"📢 <b>یادداشت تغییرات نسخه {config.BOT_VERSION}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "• 🎬 انتخاب کیفیت یوتیوب (480p / 720p / 1080p / MP3) با قفل فرستنده در گروه\n"
-        "• 🛡️ سیستم ضداسپم (Cooldown) برای محافظت از رم سرور در گروه‌ها\n"
-        "• 🌐 مسیر‌دهی WARP + پشتیبان خودکار Cobalt API و پلاگین PO Token برای یوتیوب\n"
-        "• 📸 فعال‌سازی کامل موتور SaveInsta برای دانلود سریع اینستاگرام\n"
-        "• 🇮🇷 فارسی‌سازی کامل پیام‌ها و دکمه‌ها"
+        "• 🎵 پشتیبانی کامل از <b>Spotify</b> (خواندن متادیتا و کاور اصلی + دانلود از YouTube Music + تگ کامل ID3v2.3)\n"
+        "• ☁️ پشتیبانی کامل از <b>SoundCloud</b> با کاور HD و تگ‌های کامل ID3\n"
+        "• ⚡ آپلودر هیبریدی MTProto تا ۲ گیگابایت (تک‌پارت بدون تقسیم)\n"
+        "• 🔄 پردازش هم‌زمان درخواست‌ها (Concurrent Updates)\n"
+        "• 🔎 حالت Inline (@BotUsername اسم آهنگ یا لینک) + کش هوشمند file_id\n"
+        "• 📸 دانلود استوری‌های اینستاگرام (/story) به‌صورت آلبوم واحد\n"
+        "• 📋 پشتیبانی هوشمند و صفحه‌بندی‌شده از پلی‌لیست و آلبوم Spotify/YouTube\n"
+        "• 𝕏 دانلودر کامل <b>توییتر (X)</b> با نمایش ری‌کوت، ریپلای (همراه فلش)، متن خالی، ویدیو با تغییر کیفیت و آلبوم\n"
+        "• 📸 دور زدن محدودیت ۱۰ عکس تلگرام با ارسال تا ۲۰ عکس در قالب آلبوم + کوت پایین آن\n"
+        "• ✨ طراحی ظاهری جدید با پشتیبانی از ایموجی‌های پریمیوم تلگرام و مدیریت در /panel\n"
+        "• ⚙️ پنل تنظیمات ادمین (/panel) برای تعیین محدودیت‌ها و فعال/غیرفعال کردن گروه‌ها"
     )
 
 
@@ -1155,70 +1339,89 @@ async def execute_download(
                     has_video_in_album = any(fp.suffix.lower() in VIDEO_EXTS for fp in file_paths)
                     album_kb = get_media_post_keyboard(vid_session_id if (has_video_in_album or is_video_link) else None)
 
-                    media = []
+                    chunks = [file_paths[i:i + 10] for i in range(0, min(len(file_paths), 20), 10)]
                     open_files = []
+                    first_album_msg_id = None
                     try:
-                        for idx, fp in enumerate(file_paths[:10]):
-                            fh = open(fp, "rb")
-                            open_files.append(fh)
-                            item_caption = caption if idx == 0 else None
-                            if fp.suffix.lower() in VIDEO_EXTS:
-                                media.append(InputMediaVideo(media=fh, caption=item_caption, parse_mode=ParseMode.HTML))
-                            else:
-                                media.append(InputMediaPhoto(media=fh, caption=item_caption, parse_mode=ParseMode.HTML))
+                        for chunk_idx, chunk_paths in enumerate(chunks):
+                            media = []
+                            chunk_open = []
+                            for idx, fp in enumerate(chunk_paths):
+                                fh = open(fp, "rb")
+                                chunk_open.append(fh)
+                                open_files.append(fh)
+                                if chunk_idx == 0 and idx == 0:
+                                    item_caption = caption
+                                elif chunk_idx > 0 and idx == 0:
+                                    start_num = chunk_idx * 10 + 1
+                                    end_num = start_num + len(chunk_paths) - 1
+                                    item_caption = (
+                                        f"<blockquote>{ui_icon('photo')} ادامه تصاویر ({start_num} تا {end_num} از {min(item_count, 20)})</blockquote>\n"
+                                        f"{format_bot_signature(context)}"
+                                    )
+                                else:
+                                    item_caption = None
+                                if fp.suffix.lower() in VIDEO_EXTS:
+                                    media.append(InputMediaVideo(media=fh, caption=item_caption, parse_mode=ParseMode.HTML))
+                                else:
+                                    media.append(InputMediaPhoto(media=fh, caption=item_caption, parse_mode=ParseMode.HTML))
 
-                        try:
-                            await context.bot.send_media_group(
-                                chat_id=chat_id,
-                                media=media,
-                                read_timeout=300,
-                                write_timeout=300,
-                            )
-                        except Exception as e:
-                            err_str = str(e).lower()
-                            if "parse entities" in err_str:
-                                plain_caption = f"📸 {title[:100]}\n\n▫️ پلتفرم: {platform}\n▫️ تعداد: {item_count} فایل\n▫️ حجم کل: {filesize_mb:.1f} MB"
-                                for item in media:
-                                    item.parse_mode = None
-                                    if item.caption:
-                                        item.caption = plain_caption
-                                    if hasattr(item.media, "seek"):
-                                        item.media.seek(0)
-                                await context.bot.send_media_group(
+                            reply_p = ReplyParameters(message_id=first_album_msg_id) if (chunk_idx > 0 and first_album_msg_id) else None
+                            try:
+                                sent_grp = await context.bot.send_media_group(
                                     chat_id=chat_id,
                                     media=media,
+                                    reply_parameters=reply_p,
                                     read_timeout=300,
                                     write_timeout=300,
                                 )
-                            elif "image_process_failed" in err_str or "failed to send message" in err_str or "too large" in err_str or "request entity too large" in err_str:
-                                logger.warning("send_media_group failed with %s; retrying album with quoted caption / compact photos...", e)
-                                compact_caption = (
-                                    f"{format_media_caption_title(title, '📸', max_len=600)}\n\n"
-                                    f"▫️ <b>پلتفرم:</b> {html.escape(platform)}\n"
-                                    f"▫️ <b>تعداد:</b> {item_count} فایل"
-                                )
-                                retry_media = []
-                                retry_files = []
-                                try:
-                                    for idx, fp in enumerate(file_paths[:10]):
-                                        fh = open(fp, "rb")
-                                        retry_files.append(fh)
-                                        c_cap = compact_caption if idx == 0 else None
-                                        if fp.suffix.lower() in VIDEO_EXTS:
-                                            retry_media.append(InputMediaVideo(media=fh, caption=c_cap, parse_mode=ParseMode.HTML))
-                                        else:
-                                            retry_media.append(InputMediaPhoto(media=fh, caption=c_cap, parse_mode=ParseMode.HTML))
+                                if chunk_idx == 0 and sent_grp:
+                                    first_album_msg_id = sent_grp[0].message_id
+                            except Exception as e:
+                                err_str = str(e).lower()
+                                if "parse entities" in err_str:
+                                    plain_caption = f"📸 {title[:100]}\n\n▫️ پلتفرم: {platform}\n▫️ تعداد: {item_count} فایل\n▫️ حجم کل: {filesize_mb:.1f} MB"
+                                    for item in media:
+                                        item.parse_mode = None
+                                        if item.caption:
+                                            item.caption = plain_caption
+                                        if hasattr(item.media, "seek"):
+                                            item.media.seek(0)
                                     await context.bot.send_media_group(
                                         chat_id=chat_id,
-                                        media=retry_media,
+                                        media=media,
                                         read_timeout=300,
                                         write_timeout=300,
                                     )
-                                finally:
-                                    for rfh in retry_files:
-                                        rfh.close()
-                            else:
-                                raise
+                                elif "image_process_failed" in err_str or "failed to send message" in err_str or "too large" in err_str or "request entity too large" in err_str:
+                                    logger.warning("send_media_group failed with %s; retrying album chunk with compact caption...", e)
+                                    compact_caption = (
+                                        f"{format_media_caption_title(title, '📸', max_len=600)}\n\n"
+                                        f"▫️ <b>پلتفرم:</b> {html.escape(platform)}\n"
+                                        f"▫️ <b>تعداد:</b> {item_count} فایل"
+                                    )
+                                    retry_media = []
+                                    retry_files = []
+                                    try:
+                                        for idx, fp in enumerate(chunk_paths):
+                                            fh = open(fp, "rb")
+                                            retry_files.append(fh)
+                                            c_cap = compact_caption if (chunk_idx == 0 and idx == 0) else None
+                                            if fp.suffix.lower() in VIDEO_EXTS:
+                                                retry_media.append(InputMediaVideo(media=fh, caption=c_cap, parse_mode=ParseMode.HTML))
+                                            else:
+                                                retry_media.append(InputMediaPhoto(media=fh, caption=c_cap, parse_mode=ParseMode.HTML))
+                                        await context.bot.send_media_group(
+                                            chat_id=chat_id,
+                                            media=retry_media,
+                                            read_timeout=300,
+                                            write_timeout=300,
+                                        )
+                                    finally:
+                                        for rfh in retry_files:
+                                            rfh.close()
+                                else:
+                                    raise
 
                         if album_kb:
                             try:
@@ -1348,6 +1551,407 @@ async def execute_download(
                             disable_web_page_preview=False,
                         )
                     analytics.track_download(chat_id, platform, "article")
+
+                # 4.2. Rich X (Twitter) Delivery (Video, GIF, Photo, Album up to 20, Text-only, Quote & Reply)
+                elif media_type == "twitter_post":
+                    bot_sig = format_bot_signature(context)
+                    author_name = result.get("author_name") or result.get("uploader") or "X User"
+                    author_handle = result.get("author_handle") or ""
+                    tweet_text = (result.get("tweet_text") or "").strip()
+                    tweet_url = result.get("tweet_url") or target_url
+                    main_media = result.get("main_media") or []
+                    quote_info = result.get("quote")
+                    parent_info = result.get("parent")
+                    video_variants = result.get("video_variants") or []
+
+                    # Store variants in session for "Download with different quality" button
+                    url_sessions[vid_session_id]["video_variants"] = video_variants
+                    url_sessions[vid_session_id]["owner_id"] = owner_id or chat_id
+
+                    def _tw_author_line(name: str, handle: str, icon_key: str = "user") -> str:
+                        ic = ui_icon(icon_key)
+                        safe_n = html.escape(name or "X User")
+                        if handle:
+                            safe_h = html.escape(handle)
+                            return f'{ic} <b>{safe_n}</b> (<a href="https://x.com/{safe_h}">@{safe_h}</a>)'
+                        return f"{ic} <b>{safe_n}</b>"
+
+                    def _tw_quote_block(q_text: str, q_name: str, q_handle: str, max_len: int = 550) -> str:
+                        clean_q = (q_text or "").strip()
+                        if len(clean_q) > max_len:
+                            clean_q = clean_q[: max_len - 3].rstrip() + "..."
+                        body = html.escape(clean_q) if clean_q else "<i>(بدون متن)</i>"
+                        q_auth_line = _tw_author_line(q_name, q_handle, icon_key="user")
+                        tag = "blockquote expandable" if (len(clean_q) > 220 or clean_q.count("\n") >= 4) else "blockquote"
+                        return f"<{tag}>{body}\n\n{q_auth_line}</{tag.split()[0]}>"
+
+                    def _build_tw_keyboard(has_video: bool) -> Optional[InlineKeyboardMarkup]:
+                        rows = []
+                        if has_video:
+                            vid_row = []
+                            if len(video_variants) >= 2:
+                                vid_row.append(InlineKeyboardButton("🎬 کیفیت دیگر (HD)", callback_data=f"twq:{vid_session_id}"))
+                            vid_row.append(InlineKeyboardButton("🎵 استخراج MP3", callback_data=f"dl:aud:{vid_session_id}"))
+                            rows.append(vid_row)
+                        return InlineKeyboardMarkup(rows) if rows else None
+
+                    async def _send_tw_unit(
+                        caption_html: str,
+                        media_items: List[Dict[str, Any]],
+                        caption_above: bool = False,
+                        reply_to_id: Optional[int] = None,
+                        kb: Optional[InlineKeyboardMarkup] = None,
+                    ) -> Optional[int]:
+                        """Send one Twitter unit (text-only, single photo, single video/gif, or up to 20-photo album)."""
+                        r_param = ReplyParameters(message_id=reply_to_id) if reply_to_id else None
+                        safe_cap = caption_html[:1020] if caption_html else ""
+
+                        # A. Text-only unit
+                        if not media_items:
+                            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+                            try:
+                                m_obj = await context.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=caption_html[:4090],
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=kb,
+                                    reply_parameters=r_param,
+                                    disable_web_page_preview=True,
+                                )
+                                return m_obj.message_id
+                            except Exception as e:
+                                if "custom_emoji" in str(e).lower() or "parse" in str(e).lower():
+                                    m_obj = await context.bot.send_message(
+                                        chat_id=chat_id,
+                                        text=strip_tg_emojis(caption_html)[:4090],
+                                        parse_mode=ParseMode.HTML,
+                                        reply_markup=kb,
+                                        reply_parameters=r_param,
+                                        disable_web_page_preview=True,
+                                    )
+                                    return m_obj.message_id
+                                raise
+
+                        # B. Single Media item (photo, video, or gif)
+                        if len(media_items) == 1:
+                            itm = media_items[0]
+                            fp = Path(itm["file"])
+                            itype = itm.get("type", "photo")
+                            if itype in ("video", "gif"):
+                                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+                                split_parts = itm.get("split_parts")
+                                if split_parts and len(split_parts) > 1:
+                                    first_id = None
+                                    for p_i, p_path in enumerate(split_parts):
+                                        p_cap = f"{safe_cap}\n<i>(پارت {p_i + 1}/{len(split_parts)})</i>"
+                                        with open(p_path, "rb") as pf:
+                                            sm = await context.bot.send_video(
+                                                chat_id=chat_id,
+                                                video=pf,
+                                                caption=strip_tg_emojis(p_cap)[:1020],
+                                                parse_mode=ParseMode.HTML,
+                                                supports_streaming=True,
+                                                reply_markup=kb if p_i == len(split_parts) - 1 else None,
+                                                reply_parameters=r_param if p_i == 0 else None,
+                                                read_timeout=1800,
+                                                write_timeout=1800,
+                                            )
+                                            if first_id is None:
+                                                first_id = sm.message_id
+                                    return first_id
+
+                                thumb_p = itm.get("thumb_file")
+                                thumb_fh = open(thumb_p, "rb") if (thumb_p and Path(thumb_p).exists()) else None
+                                v_mb = fp.stat().st_size / (1024 * 1024)
+                                try:
+                                    if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and v_mb > MTPROTO_THRESHOLD_MB:
+                                        ok_mt = await mtproto_upload_file(
+                                            chat_id=chat_id,
+                                            file_path=fp,
+                                            caption=strip_tg_emojis(safe_cap),
+                                            media_kind="video",
+                                            thumb_path=Path(thumb_p) if thumb_p else None,
+                                            duration=int(itm.get("duration") or 0),
+                                            width=itm.get("width"),
+                                            height=itm.get("height"),
+                                            title=author_name,
+                                            vid_session_id=vid_session_id,
+                                            status_msg=status_msg,
+                                            chat_username=chat_username,
+                                        )
+                                        if ok_mt:
+                                            return None
+                                    with open(fp, "rb") as vf:
+                                        try:
+                                            sm = await context.bot.send_video(
+                                                chat_id=chat_id,
+                                                video=vf,
+                                                thumbnail=thumb_fh,
+                                                duration=int(itm.get("duration") or 0) or None,
+                                                width=itm.get("width"),
+                                                height=itm.get("height"),
+                                                caption=safe_cap,
+                                                parse_mode=ParseMode.HTML,
+                                                supports_streaming=True,
+                                                show_caption_above_media=caption_above,
+                                                reply_markup=kb,
+                                                reply_parameters=r_param,
+                                                read_timeout=1800,
+                                                write_timeout=1800,
+                                            )
+                                            if sm and sm.video:
+                                                analytics.save_media_cache(f"video:{target_url}", "video", sm.video.file_id, title=title[:120], performer=author_name, duration=int(itm.get("duration") or 0), platform="X (Twitter)")
+                                            return sm.message_id
+                                        except Exception as e:
+                                            if "custom_emoji" in str(e).lower() or "parse" in str(e).lower():
+                                                vf.seek(0)
+                                                if thumb_fh:
+                                                    thumb_fh.seek(0)
+                                                sm = await context.bot.send_video(
+                                                    chat_id=chat_id,
+                                                    video=vf,
+                                                    thumbnail=thumb_fh,
+                                                    duration=int(itm.get("duration") or 0) or None,
+                                                    caption=strip_tg_emojis(safe_cap),
+                                                    parse_mode=ParseMode.HTML,
+                                                    supports_streaming=True,
+                                                    show_caption_above_media=caption_above,
+                                                    reply_markup=kb,
+                                                    reply_parameters=r_param,
+                                                    read_timeout=1800,
+                                                    write_timeout=1800,
+                                                )
+                                                return sm.message_id
+                                            raise
+                                finally:
+                                    if thumb_fh:
+                                        thumb_fh.close()
+                            else:
+                                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                                with open(fp, "rb") as pf:
+                                    try:
+                                        sm = await context.bot.send_photo(
+                                            chat_id=chat_id,
+                                            photo=pf,
+                                            caption=safe_cap,
+                                            parse_mode=ParseMode.HTML,
+                                            show_caption_above_media=caption_above,
+                                            reply_markup=kb,
+                                            reply_parameters=r_param,
+                                            read_timeout=300,
+                                            write_timeout=300,
+                                        )
+                                        return sm.message_id
+                                    except Exception as e:
+                                        if "custom_emoji" in str(e).lower() or "parse" in str(e).lower():
+                                            pf.seek(0)
+                                            sm = await context.bot.send_photo(
+                                                chat_id=chat_id,
+                                                photo=pf,
+                                                caption=strip_tg_emojis(safe_cap),
+                                                parse_mode=ParseMode.HTML,
+                                                show_caption_above_media=caption_above,
+                                                reply_markup=kb,
+                                                reply_parameters=r_param,
+                                                read_timeout=300,
+                                                write_timeout=300,
+                                            )
+                                            return sm.message_id
+                                        raise
+
+                        # C. Multi-item Album (supports up to 20 photos/videos via quoted continuation chunk!)
+                        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                        capped = media_items[:20]
+                        tw_chunks = [capped[i:i + 10] for i in range(0, len(capped), 10)]
+                        anchor_msg_id = reply_to_id
+                        first_sent_id = None
+                        for c_idx, c_items in enumerate(tw_chunks):
+                            mg = []
+                            handles = []
+                            try:
+                                for i_idx, itm in enumerate(c_items):
+                                    fh = open(itm["file"], "rb")
+                                    handles.append(fh)
+                                    if c_idx == 0 and i_idx == 0:
+                                        c_cap = strip_tg_emojis(safe_cap)
+                                    elif c_idx > 0 and i_idx == 0:
+                                        s_n = c_idx * 10 + 1
+                                        e_n = s_n + len(c_items) - 1
+                                        c_cap = f"<blockquote>📸 ادامه تصاویر ({s_n} تا {e_n} از {len(capped)})</blockquote>\n{strip_tg_emojis(bot_sig)}"
+                                    else:
+                                        c_cap = None
+                                    if itm.get("type") in ("video", "gif"):
+                                        mg.append(InputMediaVideo(media=fh, caption=c_cap, parse_mode=ParseMode.HTML if c_cap else None))
+                                    else:
+                                        mg.append(InputMediaPhoto(media=fh, caption=c_cap, parse_mode=ParseMode.HTML if c_cap else None))
+                                cur_rp = ReplyParameters(message_id=anchor_msg_id) if anchor_msg_id else None
+                                sent_grp = await context.bot.send_media_group(
+                                    chat_id=chat_id,
+                                    media=mg,
+                                    reply_parameters=cur_rp,
+                                    read_timeout=300,
+                                    write_timeout=300,
+                                )
+                                if sent_grp:
+                                    if first_sent_id is None:
+                                        first_sent_id = sent_grp[0].message_id
+                                    anchor_msg_id = sent_grp[0].message_id
+                            finally:
+                                for h in handles:
+                                    h.close()
+                        if kb:
+                            try:
+                                await context.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=f"{ui_icon('sparkle')} گزینه‌های بیشتر:",
+                                    reply_markup=kb,
+                                    parse_mode=ParseMode.HTML,
+                                )
+                            except Exception:
+                                pass
+                        return first_sent_id
+
+                    # --- Dispatch Twitter Layout ---
+                    has_any_vid = any(m.get("type") in ("video", "gif") for m in main_media) or any(
+                        m.get("type") in ("video", "gif") for m in ((quote_info or {}).get("media") or [])
+                    )
+                    tw_kb = _build_tw_keyboard(has_any_vid)
+
+                    # Layout 1: Reply-Tweet (Parent on Top -> Arrow -> Reply as Quote below!)
+                    if parent_info:
+                        p_header = _tw_author_line(parent_info["author_name"], parent_info["author_handle"], "user")
+                        p_body = html.escape(parent_info["text"][:450]) if parent_info.get("text") else ""
+                        p_media = parent_info.get("media") or []
+                        arrow_sep = f"   {ui_icon('arrow')}"
+                        reply_quote = _tw_quote_block(tweet_text, author_name, author_handle)
+
+                        if p_media and main_media:
+                            # Both parent and reply have media: send Parent unit first, then Reply Quote unit right beneath it
+                            top_cap = f"{p_header}\n\n{p_body}" if p_body else p_header
+                            p_msg_id = await _send_tw_unit(top_cap, p_media, caption_above=True)
+                            bot_cap = f"{arrow_sep}\n{reply_quote}\n\n{bot_sig}"
+                            await _send_tw_unit(bot_cap, main_media, caption_above=True, reply_to_id=p_msg_id, kb=tw_kb)
+                        else:
+                            # Single unified post: Parent -> Arrow -> Quoted Reply + Media
+                            parts_txt = [p_header]
+                            if p_body:
+                                parts_txt.append(p_body)
+                            parts_txt.append(arrow_sep)
+                            parts_txt.append(reply_quote)
+                            parts_txt.append(bot_sig)
+                            full_cap = "\n\n".join(parts_txt)
+                            combined_media = main_media or p_media
+                            await _send_tw_unit(full_cap, combined_media, caption_above=True, kb=tw_kb)
+
+                    # Layout 2: Quote-Tweet (Quoting tweet on Top + Original Quoted Tweet as Quote below!)
+                    elif quote_info:
+                        q_media = quote_info.get("media") or []
+                        top_header = _tw_author_line(author_name, author_handle, "user")
+                        top_body = html.escape(tweet_text[:450]) if tweet_text else ""
+                        quoted_block = _tw_quote_block(
+                            quote_info.get("text", ""),
+                            quote_info.get("author_name", "X User"),
+                            quote_info.get("author_handle", ""),
+                        )
+
+                        if main_media and q_media:
+                            # Both quoting tweet and quoted tweet have media (like screenshot 5: Saruman above, Joker in quote below!)
+                            cap_top = f"{top_header}\n\n{top_body}" if top_body else top_header
+                            m1_id = await _send_tw_unit(cap_top, main_media, caption_above=True)
+                            cap_bot = f"{quoted_block}\n\n{bot_sig}"
+                            await _send_tw_unit(cap_bot, q_media, caption_above=True, reply_to_id=m1_id, kb=tw_kb)
+                        else:
+                            # Single unified Quote-Tweet card (like screenshots 2, 3, 4!)
+                            parts_txt = [top_header]
+                            if top_body:
+                                parts_txt.append(top_body)
+                            parts_txt.append(quoted_block)
+                            parts_txt.append(bot_sig)
+                            full_cap = "\n\n".join(parts_txt)
+                            combined_media = main_media or q_media
+                            await _send_tw_unit(full_cap, combined_media, caption_above=True, kb=tw_kb)
+
+                    # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — like screenshot 1!)
+                    else:
+                        if len(main_media) == 1 and main_media[0].get("type") in ("video", "gif"):
+                            # Screenshot 1 style: Video on top, text + 𝕏 Author + ✈️ @BotUsername below
+                            body_esc = html.escape(tweet_text[:650]) if tweet_text else ""
+                            auth_line = _tw_author_line(author_name, author_handle, "x")
+                            cap_parts = [p for p in (body_esc, auth_line, bot_sig) if p]
+                            full_cap = "\n\n".join(cap_parts)
+                            await _send_tw_unit(full_cap, main_media, caption_above=False, kb=tw_kb)
+                        else:
+                            auth_line = _tw_author_line(author_name, author_handle, "user")
+                            body_esc = html.escape(tweet_text[:800]) if tweet_text else ""
+                            cap_parts = [auth_line]
+                            if body_esc:
+                                cap_parts.append(body_esc)
+                            cap_parts.append(bot_sig)
+                            full_cap = "\n\n".join(cap_parts)
+                            await _send_tw_unit(full_cap, main_media, caption_above=bool(main_media), kb=tw_kb)
+
+                    analytics.track_download(chat_id, "X (Twitter)", "video" if has_any_vid else ("photo" if main_media else "article"))
+
+                # 4.5. Audio file delivery (when returned via download_media)
+                elif media_type == "audio":
+                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
+                    file_path = result["file_path"]
+                    thumb_file = result.get("thumb_file")
+                    uploader = result.get("uploader", "")
+                    album = result.get("album", "")
+                    year = result.get("year", "")
+
+                    thumb_handle = None
+                    if thumb_file and Path(thumb_file).exists():
+                        try:
+                            thumb_handle = open(thumb_file, "rb")
+                        except Exception:
+                            thumb_handle = None
+
+                    dur_formatted = format_duration(duration)
+                    artist_line = f"\n▫️ <b>خواننده:</b> {html.escape(uploader)}" if (uploader and uploader != "Unknown") else ""
+                    album_line = f"\n▫️ <b>آلبوم:</b> {html.escape(album)}" if album else ""
+                    year_line = f" ({html.escape(year)})" if year else ""
+                    dur_line = f"\n▫️ <b>مدت زمان:</b> {dur_formatted}" if dur_formatted else ""
+                    caption = (
+                        f"{format_media_caption_title(title, '🎵')}\n\n"
+                        f"▫️ <b>پلتفرم:</b> {html.escape(platform)}{artist_line}{album_line}{year_line}\n"
+                        f"▫️ <b>فرمت:</b> MP3 (192 kbps)\n"
+                        f"▫️ <b>حجم:</b> {filesize_mb:.1f} MB{dur_line}"
+                    )
+                    try:
+                        aud_sent_mtproto = False
+                        if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and filesize_mb > MTPROTO_THRESHOLD_MB:
+                            aud_sent_mtproto = await mtproto_upload_file(
+                                chat_id=chat_id,
+                                file_path=Path(file_path),
+                                caption=caption,
+                                media_kind="audio",
+                                thumb_path=Path(thumb_file) if thumb_file else None,
+                                duration=int(duration or 0),
+                                title=title,
+                                performer=uploader or platform,
+                                status_msg=status_msg,
+                                chat_username=chat_username,
+                            )
+                        if not aud_sent_mtproto:
+                            with open(file_path, "rb") as f:
+                                await context.bot.send_audio(
+                                    chat_id=chat_id,
+                                    audio=f,
+                                    thumbnail=thumb_handle,
+                                    title=title,
+                                    performer=uploader or platform,
+                                    duration=int(duration) if duration else None,
+                                    caption=caption,
+                                    parse_mode=ParseMode.HTML,
+                                    read_timeout=300,
+                                    write_timeout=300,
+                                )
+                    finally:
+                        if thumb_handle:
+                            thumb_handle.close()
+                    analytics.track_download(chat_id, platform, "audio")
 
                 # 5. Single Video delivery
                 else:
@@ -1502,7 +2106,7 @@ async def execute_download(
                             if not vid_sent_mtproto:
                               with open(file_path, "rb") as f:
                                 try:
-                                    await context.bot.send_video(
+                                    sent_vid_msg = await context.bot.send_video(
                                         chat_id=chat_id,
                                         video=f,
                                         thumbnail=thumb_handle,
@@ -1516,6 +2120,26 @@ async def execute_download(
                                         read_timeout=1800,
                                         write_timeout=1800,
                                     )
+                                    if sent_vid_msg and sent_vid_msg.video:
+                                        v_cache_key = f"video:{target_url}:{resolution or 'best'}"
+                                        analytics.save_media_cache(
+                                            v_cache_key,
+                                            "video",
+                                            sent_vid_msg.video.file_id,
+                                            title=title,
+                                            performer=platform,
+                                            duration=int(duration or 0),
+                                            platform=platform,
+                                        )
+                                        analytics.save_media_cache(
+                                            f"video:{target_url}",
+                                            "video",
+                                            sent_vid_msg.video.file_id,
+                                            title=title,
+                                            performer=platform,
+                                            duration=int(duration or 0),
+                                            platform=platform,
+                                        )
                                 except Exception as e:
                                     err_str = str(e).lower()
                                     if "parse entities" in err_str:
@@ -1599,6 +2223,11 @@ async def execute_download(
                             thumb_handle.close()
 
                     analytics.track_download(chat_id, platform, "video")
+
+                # Record daily user quota usage & group stats
+                analytics.record_user_daily_usage(owner_id or chat_id, filesize_mb)
+                if chat_id < 0:
+                    analytics.track_group_download(chat_id)
 
                 # Cleanup temp files
                 if dir_path:
@@ -1714,6 +2343,8 @@ async def execute_download(
                 dir_path = result["dir_path"]
                 title = result.get("title", "Audio")
                 uploader = result.get("uploader", "Unknown")
+                album = result.get("album", "")
+                year = result.get("year", "")
                 duration = result.get("duration", 0)
                 filesize_mb = result.get("filesize_mb", 0)
 
@@ -1722,12 +2353,15 @@ async def execute_download(
                     thumb_handle = open(thumb_file, "rb")
 
                 dur_formatted = format_duration(duration)
+                artist_line = f"\n▫️ <b>خواننده:</b> {html.escape(uploader)}" if (uploader and uploader != "Unknown") else ""
+                album_line = f"\n▫️ <b>آلبوم:</b> {html.escape(album)}" if album else ""
+                year_suffix = f" ({html.escape(year)})" if year else ""
                 dur_line = f"\n▫️ <b>مدت زمان:</b> {dur_formatted}" if dur_formatted else ""
                 plain_dur_line = f"\n▫️ مدت زمان: {dur_formatted}" if dur_formatted else ""
 
                 caption = (
                     f"{format_media_caption_title(title, '🎵')}\n\n"
-                    f"▫️ <b>پلتفرم:</b> {html.escape(platform)}\n"
+                    f"▫️ <b>پلتفرم:</b> {html.escape(platform)}{artist_line}{album_line}{year_suffix}\n"
                     f"▫️ <b>فرمت:</b> MP3 (192 kbps)\n"
                     f"▫️ <b>حجم:</b> {filesize_mb:.1f} MB{dur_line}"
                 )
@@ -1760,7 +2394,7 @@ async def execute_download(
                         )
                     if not aud_sent_mtproto:
                       with open(file_path, "rb") as f:
-                        await context.bot.send_audio(
+                        sent_aud_msg = await context.bot.send_audio(
                             chat_id=chat_id,
                             audio=f,
                             thumbnail=thumb_handle,
@@ -1773,6 +2407,16 @@ async def execute_download(
                             read_timeout=300,
                             write_timeout=300,
                         )
+                        if sent_aud_msg and sent_aud_msg.audio:
+                            analytics.save_media_cache(
+                                f"audio:{target_url}",
+                                "audio",
+                                sent_aud_msg.audio.file_id,
+                                title=title,
+                                performer=uploader,
+                                duration=int(duration or 0),
+                                platform=platform,
+                            )
                 except Exception as e:
                     if "parse entities" in str(e).lower():
                         if thumb_handle and hasattr(thumb_handle, "seek"):
@@ -1802,7 +2446,10 @@ async def execute_download(
                     if thumb_handle:
                         thumb_handle.close()
 
-                analytics.track_download(chat_id, platform, "audio")
+                analytics.track_download(owner_id or chat_id, platform, "audio")
+                analytics.record_user_daily_usage(owner_id or chat_id, filesize_mb)
+                if chat_id < 0:
+                    analytics.track_group_download(chat_id)
 
                 if dir_path:
                     downloader.cleanup(dir_path)
@@ -1870,6 +2517,796 @@ async def execute_download(
                     )
 
 
+# ====================================================================
+# Smart Playlist / Album Pagination (Spotify & YouTube)
+# ====================================================================
+
+PLAYLIST_PAGE_SIZE = 8
+
+
+def build_playlist_page(pl_id: str, page: int = 0) -> tuple:
+    """Render a paginated Persian track list and inline keyboard for a playlist/album."""
+    sess = playlist_sessions.get(pl_id)
+    if not sess:
+        return ("⚠️ <i>مهلت این پلی‌لیست تمام شده است. لطفاً لینک را دوباره بفرستید.</i>", None)
+
+    tracks = sess.get("tracks") or []
+    total = len(tracks)
+    total_pages = max(1, (total + PLAYLIST_PAGE_SIZE - 1) // PLAYLIST_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PLAYLIST_PAGE_SIZE
+    end = min(total, start + PLAYLIST_PAGE_SIZE)
+
+    platform = sess.get("platform", "Playlist")
+    kind_fa = "آلبوم" if sess.get("kind") == "album" else "پلی‌لیست"
+    pl_title = sess.get("title", "Playlist")
+    icon = "🎵" if platform == "Spotify" else "🎬"
+
+    text = (
+        f"{icon} <b>{html.escape(pl_title[:120])}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"▫️ <b>پلتفرم:</b> {html.escape(platform)} ({kind_fa})\n"
+        f"▫️ <b>تعداد ترک‌ها:</b> <code>{total}</code> | <b>صفحه:</b> <code>{page + 1}/{total_pages}</code>\n\n"
+        f"👇 روی هر ترک بزنید تا <b>تکی</b> و بدون فشار به سرور دانلود شود:"
+    )
+
+    rows = []
+    for idx in range(start, end):
+        tr = tracks[idx]
+        t_num = tr.get("index", idx + 1)
+        t_name = (tr.get("title") or f"Track {t_num}").strip()
+        t_art = (tr.get("artist") or "").strip()
+        dur_str = format_duration(tr.get("duration") or 0)
+        label_core = f"{t_num}. {t_name}"
+        if t_art and t_art.lower() not in t_name.lower() and len(label_core) < 32:
+            label_core = f"{t_num}. {t_art[:16]} - {t_name}"
+        if len(label_core) > 46:
+            label_core = label_core[:43].rstrip() + "..."
+        if dur_str:
+            label_core = f"{label_core} ({dur_str})"
+        rows.append([InlineKeyboardButton(label_core, callback_data=f"pl:dl:{pl_id}:{idx}")])
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"pl:pg:{pl_id}:{page - 1}"))
+    nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"pl:noop:{pl_id}"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"pl:pg:{pl_id}:{page + 1}"))
+    if total_pages > 1:
+        rows.append(nav_row)
+
+    rows.append([InlineKeyboardButton("❌ بستن لیست", callback_data=f"pl:close:{pl_id}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+# ====================================================================
+# Instagram Story Command (/story <username>)
+# ====================================================================
+
+async def story_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /story <username> to download all active public Instagram stories as a single album."""
+    if not await check_user_auth(update, context):
+        return
+    if not await check_user_download_quota(update, context):
+        return
+
+    message = update.effective_message
+    if not message:
+        return
+
+    raw_arg = " ".join(context.args).strip() if context.args else ""
+    if not raw_arg:
+        await message.reply_text(
+            "📸 <b>دانلودر استوری اینستاگرام</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "💡 <b>نحوه استفاده:</b>\n"
+            "• <code>/story cristiano</code>\n"
+            "• <code>/story @cristiano</code>\n"
+            "• <code>/story https://instagram.com/stories/cristiano/</code>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+        return
+
+    remaining = check_user_cooldown(update.effective_user)
+    if remaining > 0:
+        await message.reply_text(
+            f"⏳ لطفاً <b>{remaining} ثانیه</b> صبر کنید و بعد دوباره امتحان کنید.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    username = extract_instagram_story_username(raw_arg)
+    if not username:
+        await message.reply_text(
+            "⚠️ <b>نام کاربری اینستاگرام معتبر نیست.</b>\nمثال: <code>/story cristiano</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    story_url = f"https://www.instagram.com/stories/{username}/"
+    status_msg = await message.reply_text(
+        f"📸 <b>در حال دریافت استوری‌های فعال @{html.escape(username)}...</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    sender_id = update.effective_user.id if update.effective_user else message.chat.id
+    await execute_download(
+        chat_id=message.chat.id,
+        status_msg=status_msg,
+        target_url=story_url,
+        platform="Instagram",
+        action="media",
+        context=context,
+        owner_id=sender_id,
+        chat_username=getattr(message.chat, "username", None) or getattr(update.effective_user, "username", None),
+    )
+
+
+# ====================================================================
+# Admin Settings Panel & Group Management (/panel, /settings)
+# ====================================================================
+
+ADMIN_SETTING_META = {
+    "daily_download_limit": {
+        "label": "📥 سقف دانلود روزانه هر کاربر",
+        "unit": "دانلود",
+        "presets": [("نامحدود", "0"), ("5", "5"), ("10", "10"), ("20", "20"), ("50", "50"), ("100", "100")],
+    },
+    "daily_mb_limit": {
+        "label": "💾 سهمیه حجم روزانه هر کاربر",
+        "unit": "MB",
+        "presets": [("نامحدود", "0"), ("200 MB", "200"), ("500 MB", "500"), ("1 GB", "1024"), ("2 GB", "2048"), ("5 GB", "5120")],
+    },
+    "max_file_size_mb": {
+        "label": "📦 حداکثر حجم مجاز هر فایل",
+        "unit": "MB",
+        "presets": [("پیش‌فرض سرور", "0"), ("50 MB", "50"), ("200 MB", "200"), ("500 MB", "500"), ("1 GB", "1000"), ("2 GB", "2000")],
+    },
+    "user_cooldown_seconds": {
+        "label": "⏱️ کول‌داون ضداسپم کاربران",
+        "unit": "ثانیه",
+        "presets": [("خاموش (0)", "0"), ("5 ثانیه", "5"), ("12 ثانیه", "12"), ("30 ثانیه", "30"), ("60 ثانیه", "60")],
+    },
+    "max_concurrent_downloads": {
+        "label": "🔄 تعداد دانلود همزمان",
+        "unit": "دانلود",
+        "presets": [("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("6", "6")],
+    },
+}
+
+
+def build_admin_panel_view() -> tuple:
+    """Build main admin settings & group management panel."""
+    dl_lim = analytics.get_setting_int("daily_download_limit", 0)
+    mb_lim = analytics.get_setting_float("daily_mb_limit", 0.0)
+    file_cap = analytics.get_setting_float("max_file_size_mb", 0.0)
+    cooldown = get_user_cooldown_seconds()
+    conc = get_max_concurrent_downloads()
+    inline_on = is_inline_mode_enabled()
+    maint_on = is_maintenance_mode()
+
+    groups = analytics.get_groups(only_member=True)
+    active_g = sum(1 for g in groups if g["is_enabled"])
+    eff_limit = downloader._get_effective_upload_limit_mb()
+
+    dl_str = f"{dl_lim} عدد" if dl_lim > 0 else "نامحدود"
+    mb_str = f"{mb_lim:.0f} MB" if mb_lim > 0 else "نامحدود"
+    fcap_str = f"{file_cap:.0f} MB" if file_cap > 0 else f"پیش‌فرض ({eff_limit:.0f} MB)"
+
+    text = (
+        "⚙️ <b>پنل تنظیمات ادمین و مدیریت گروه‌ها</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"📥 <b>سقف دانلود روزانه:</b> <code>{dl_str}</code>\n"
+        f"💾 <b>سهمیه حجم روزانه:</b> <code>{mb_str}</code>\n"
+        f"📦 <b>حداکثر حجم هر فایل:</b> <code>{fcap_str}</code>\n"
+        f"⏱️ <b>کول‌داون ضداسپم:</b> <code>{cooldown} ثانیه</code>\n"
+        f"🔄 <b>دانلود همزمان:</b> <code>{conc}</code>\n"
+        f"🔎 <b>حالت Inline:</b> <code>{'فعال ✅' if inline_on else 'غیرفعال 🔴'}</code>\n"
+        f"🛠️ <b>حالت تعمیرات:</b> <code>{'روشن 🟡' if maint_on else 'خاموش 🟢'}</code>\n"
+        f"👥 <b>گروه‌های ربات:</b> <code>{active_g} فعال / {len(groups)} کل</code>\n\n"
+        "<i>تمامی محدودیت‌ها برای ادمین اعمال نمی‌شوند و بلافاصله ذخیره می‌گردند.</i>"
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📥 سقف دانلود روزانه", callback_data="adm:set:daily_download_limit"),
+            InlineKeyboardButton("💾 سهمیه حجم روزانه", callback_data="adm:set:daily_mb_limit"),
+        ],
+        [
+            InlineKeyboardButton("📦 حداکثر حجم فایل", callback_data="adm:set:max_file_size_mb"),
+            InlineKeyboardButton("⏱️ کول‌داون", callback_data="adm:set:user_cooldown_seconds"),
+        ],
+        [
+            InlineKeyboardButton("🔄 دانلود همزمان", callback_data="adm:set:max_concurrent_downloads"),
+            InlineKeyboardButton(f"🔎 Inline: {'✅' if inline_on else '🔴'}", callback_data="adm:toggle:inline_enabled"),
+        ],
+        [
+            InlineKeyboardButton(f"🛠️ تعمیرات: {'🟡' if maint_on else '🟢'}", callback_data="adm:toggle:maintenance_mode"),
+            InlineKeyboardButton(f"✨ ایموجی پریمیوم: {'✅' if is_premium_emojis_enabled() else '🔴'}", callback_data="adm:toggle:premium_emojis"),
+        ],
+        [
+            InlineKeyboardButton(f"👥 مدیریت گروه‌ها ({len(groups)})", callback_data="adm:groups:0"),
+        ],
+        [
+            InlineKeyboardButton("🔄 بروزرسانی پنل", callback_data="adm:main"),
+        ],
+    ])
+    return text, keyboard
+
+
+def build_setting_menu_view(setting_key: str) -> tuple:
+    """Build preset selection menu for a single admin numeric setting."""
+    meta = ADMIN_SETTING_META.get(setting_key)
+    if not meta:
+        return build_admin_panel_view()
+
+    cur_val = analytics.get_setting(setting_key, "پیش‌فرض")
+    text = (
+        f"⚙️ <b>تنظیم {meta['label']}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"▫️ <b>مقدار فعلی:</b> <code>{html.escape(str(cur_val))}</code> ({meta['unit']})\n\n"
+        "یکی از مقادیر آماده زیر را انتخاب کنید یا عدد دلخواه وارد کنید:"
+    )
+
+    rows = []
+    presets = meta["presets"]
+    for i in range(0, len(presets), 2):
+        row = []
+        for label, val in presets[i:i + 2]:
+            row.append(InlineKeyboardButton(label, callback_data=f"adm:apply:{setting_key}:{val}"))
+        rows.append(row)
+
+    rows.append([InlineKeyboardButton("✏️ وارد کردن عدد دلخواه", callback_data=f"adm:custom:{setting_key}")])
+    rows.append([InlineKeyboardButton("🔙 بازگشت به پنل", callback_data="adm:main")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def build_groups_menu_view(page: int = 0) -> tuple:
+    """Build paginated list of groups the bot is in, with 1-click enable/disable toggles."""
+    groups = analytics.get_groups(only_member=True)
+    page_size = 8
+    total = len(groups)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start = page * page_size
+    end = min(total, start + page_size)
+
+    active_count = sum(1 for g in groups if g["is_enabled"])
+    if total == 0:
+        text = (
+            "👥 <b>مدیریت گروه‌های ربات</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "<i>ربات هنوز در هیچ گروهی ثبت نشده است.</i>\n"
+            "💡 به محض اضافه شدن ربات به یک گروه (یا ارسال اولین پیام در گروه)، نام آن خودکار در این لیست ظاهر می‌شود."
+        )
+    else:
+        text = (
+            "👥 <b>مدیریت گروه‌های ربات</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"▫️ <b>تعداد کل گروه‌ها:</b> <code>{total}</code> (<b>{active_count}</b> فعال، <b>{total - active_count}</b> غیرفعال)\n"
+            f"▫️ <b>صفحه:</b> <code>{page + 1}/{total_pages}</code>\n\n"
+            "👇 روی نام هر گروه کلیک کنید تا آن را <b>فعال ✅</b> یا <b>غیرفعال 🔴</b> کنید:"
+        )
+
+    rows = []
+    for g in groups[start:end]:
+        icon = "🟢" if g["is_enabled"] else "🔴"
+        g_title = (g["title"] or str(g["chat_id"]))[:32]
+        dls = g.get("downloads", 0)
+        btn_label = f"{icon} {g_title} ({dls}📥)"
+        rows.append([InlineKeyboardButton(btn_label, callback_data=f"adm:gtog:{g['chat_id']}:{page}")])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"adm:groups:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="adm:noop"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"adm:groups:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([
+        InlineKeyboardButton("🔄 بروزرسانی", callback_data=f"adm:groups:{page}"),
+        InlineKeyboardButton("🔙 بازگشت به پنل", callback_data="adm:main"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def panel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /panel and /settings commands (Admin settings & group control panel)."""
+    if not await check_user_auth(update, context):
+        return
+    user = update.effective_user
+    if not is_bot_admin(user):
+        await update.effective_message.reply_text(
+            "⛔ <b>دسترسی محدود:</b> پنل تنظیمات و مدیریت گروه‌ها مخصوص ادمین ربات است.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    text, kb = build_admin_panel_view()
+    await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+async def my_chat_member_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Automatically track when the bot is added to or removed from a group/supergroup."""
+    my_cm = update.my_chat_member
+    if not my_cm or not my_cm.chat:
+        return
+    chat = my_cm.chat
+    if chat.type not in ("group", "supergroup"):
+        return
+    new_status = getattr(my_cm.new_chat_member, "status", "")
+    if new_status in ("member", "administrator", "creator"):
+        analytics.track_group(
+            chat.id,
+            title=getattr(chat, "title", "") or "",
+            username=getattr(chat, "username", "") or "",
+            chat_type=chat.type,
+            is_member=True,
+        )
+        logger.info("Bot joined/active in group %s (%s)", chat.title, chat.id)
+    elif new_status in ("left", "kicked", "banned"):
+        analytics.mark_group_left(chat.id)
+        logger.info("Bot removed/left group %s (%s)", chat.title, chat.id)
+
+
+# ====================================================================
+# Inline Mode (@BotUsername <song name or link>)
+# ====================================================================
+
+async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle @BotUsername <song name or URL> inline queries from any chat or group."""
+    iq = update.inline_query
+    if not iq:
+        return
+    user = iq.from_user
+    if user:
+        analytics.track_user(user.id, user.username, user.first_name)
+
+    bot_username = context.bot.username or ""
+    if not is_inline_mode_enabled() and not is_bot_admin(user):
+        await iq.answer(
+            [
+                InlineQueryResultArticle(
+                    id="inline_disabled",
+                    title="🔴 حالت Inline موقتاً غیرفعال است",
+                    description="ادمین ربات حالت Inline را موقتاً خاموش کرده است.",
+                    input_message_content=InputTextMessageContent("حالت Inline ربات در حال حاضر غیرفعال است."),
+                )
+            ],
+            cache_time=5,
+            is_personal=True,
+        )
+        return
+
+    if is_maintenance_mode() and not is_bot_admin(user):
+        await iq.answer(
+            [
+                InlineQueryResultArticle(
+                    id="inline_maint",
+                    title="🛠️ ربات در حالت تعمیرات است",
+                    description="لطفاً کمی بعد دوباره امتحان کنید.",
+                    input_message_content=InputTextMessageContent("🛠️ ربات موقتاً در حالت تعمیرات است."),
+                )
+            ],
+            cache_time=5,
+            is_personal=True,
+        )
+        return
+
+    query_text = (iq.query or "").strip()
+    if len(query_text) < 2:
+        await iq.answer(
+            [
+                InlineQueryResultArticle(
+                    id="inline_help",
+                    title="🔎 نام آهنگ یا لینک را بنویسید...",
+                    description="مثال: blinding lights یا لینک اینستاگرام، تیک‌تاک، یوتیوب، اسپاتیفای",
+                    input_message_content=InputTextMessageContent(
+                        f"💡 برای استفاده از حالت Inline، آیدی @{bot_username} و سپس نام آهنگ یا لینک را تایپ کنید."
+                    ),
+                )
+            ],
+            cache_time=10,
+            is_personal=True,
+        )
+        return
+
+    results = []
+    cleanup_expired_sessions()
+    urls = find_urls(query_text)
+
+    # Case 1: User typed a URL inline
+    if urls:
+        target_url = urls[0]
+        platform = detect_platform(target_url)
+        link_type = detect_link_type(target_url)
+
+        # Check instant file_id cache first
+        for c_kind in ("audio", "video"):
+            cached = analytics.get_media_cache(f"{c_kind}:{target_url}")
+            if cached and cached.get("file_id"):
+                c_title = cached.get("title") or platform
+                c_cap = f"{format_media_caption_title(c_title, '🎵' if c_kind == 'audio' else '🎬')}\n▫️ <b>پلتفرم:</b> {html.escape(platform)}"
+                if c_kind == "audio":
+                    results.append(
+                        InlineQueryResultCachedAudio(
+                            id=f"ca_{uuid.uuid4().hex[:10]}",
+                            audio_file_id=cached["file_id"],
+                            caption=c_cap,
+                            parse_mode=ParseMode.HTML,
+                        )
+                    )
+                else:
+                    results.append(
+                        InlineQueryResultCachedVideo(
+                            id=f"cv_{uuid.uuid4().hex[:10]}",
+                            video_file_id=cached["file_id"],
+                            title=f"⚡ {c_title[:60]} (ارسال فوری)",
+                            description=f"{platform} — آماده در کش",
+                            caption=c_cap,
+                            parse_mode=ParseMode.HTML,
+                        )
+                    )
+
+        # Build inline download cards
+        options = []
+        if platform in ("Spotify", "SoundCloud") or link_type == "audio":
+            options.append(("audio", None, f"🎵 دانلود آهنگ از {platform} (MP3)", "تگ کامل ID3 + کاور اصلی"))
+        elif platform == "YouTube":
+            options.append(("audio", None, "🎵 دانلود صوت MP3 از یوتیوب", "کیفیت 192kbps همراه با کاور"))
+            options.append(("media", 720, "🎬 دانلود ویدیو یوتیوب (720p)", "ارسال مستقیم در همین چت"))
+        else:
+            options.append(("media", None, f"📥 دانلود مدیا از {platform}", "ویدیو یا تصویر با کیفیت اصلی"))
+            options.append(("audio", None, f"🎵 استخراج MP3 از {platform}", "تبدیل صوت به MP3 192kbps"))
+
+        for act, res_v, opt_title, opt_desc in options:
+            tok = uuid.uuid4().hex[:10]
+            inline_sessions[tok] = {
+                "url": target_url,
+                "platform": platform,
+                "action": act,
+                "resolution": res_v,
+                "title": opt_title,
+                "artist": platform,
+                "owner_id": user.id if user else 0,
+                "time": time.time(),
+            }
+            kb_rows = [[InlineKeyboardButton("⬇️ دانلود و ارسال در همین چت", callback_data=f"il:go:{tok}")]]
+            if bot_username:
+                kb_rows.append([InlineKeyboardButton("🤖 دریافت مستقیم در ربات", url=f"https://t.me/{bot_username}?start=dl_{tok}")])
+            results.append(
+                InlineQueryResultArticle(
+                    id=f"il_{tok}",
+                    title=opt_title,
+                    description=opt_desc,
+                    input_message_content=InputTextMessageContent(
+                        f"⏳ <b>{html.escape(opt_title)}</b>\n"
+                        f"▫️ <b>پلتفرم:</b> {html.escape(platform)}\n\n"
+                        f"<i>برای تبدیل این پیام به فایل اصلی، روی دکمه زیر بزنید:</i>",
+                        parse_mode=ParseMode.HTML,
+                    ),
+                    reply_markup=InlineKeyboardMarkup(kb_rows),
+                )
+            )
+
+        try:
+            await iq.answer(results[:10], cache_time=5, is_personal=True)
+        except Exception as e:
+            logger.debug("Inline URL answer failed: %s", e)
+        return
+
+    # Case 2: Song / Video Search Query
+    seen_file_ids = set()
+    cached_hits = analytics.search_media_cache(query_text, limit=3)
+    for ch in cached_hits:
+        fid = ch.get("file_id")
+        if not fid or fid in seen_file_ids:
+            continue
+        seen_file_ids.add(fid)
+        c_title = ch.get("title") or query_text
+        c_plat = ch.get("platform") or "Music"
+        if ch.get("media_type") == "audio":
+            results.append(
+                InlineQueryResultCachedAudio(
+                    id=f"ch_{uuid.uuid4().hex[:10]}",
+                    audio_file_id=fid,
+                    caption=f"{format_media_caption_title(c_title, '🎵')}\n▫️ <b>منبع:</b> {html.escape(c_plat)}",
+                    parse_mode=ParseMode.HTML,
+                )
+            )
+
+    tracks = await downloader.search_inline_tracks(query_text, limit=6)
+    for tr in tracks:
+        t_url = tr["url"]
+        t_title = tr["title"]
+        t_artist = tr["artist"]
+        t_dur = format_duration(tr.get("duration") or 0)
+        cached_tr = analytics.get_media_cache(f"audio:{t_url}")
+        if cached_tr and cached_tr.get("file_id") and cached_tr["file_id"] not in seen_file_ids:
+            seen_file_ids.add(cached_tr["file_id"])
+            results.append(
+                InlineQueryResultCachedAudio(
+                    id=f"trc_{uuid.uuid4().hex[:10]}",
+                    audio_file_id=cached_tr["file_id"],
+                    caption=f"{format_media_caption_title(t_title, '🎵')}\n▫️ <b>خواننده:</b> {html.escape(t_artist)}",
+                    parse_mode=ParseMode.HTML,
+                )
+            )
+            continue
+
+        tok = uuid.uuid4().hex[:10]
+        inline_sessions[tok] = {
+            "url": t_url,
+            "platform": "YouTube",
+            "action": "audio",
+            "resolution": None,
+            "title": t_title,
+            "artist": t_artist,
+            "duration": tr.get("duration") or 0,
+            "owner_id": user.id if user else 0,
+            "time": time.time(),
+        }
+        desc_parts = [p for p in (t_artist, t_dur, "MP3 192kbps") if p]
+        kb_rows = [[InlineKeyboardButton("⬇️ دانلود و ارسال آهنگ (MP3)", callback_data=f"il:go:{tok}")]]
+        if bot_username:
+            kb_rows.append([InlineKeyboardButton("🤖 دریافت در پیوی ربات", url=f"https://t.me/{bot_username}?start=dl_{tok}")])
+        results.append(
+            InlineQueryResultArticle(
+                id=f"il_{tok}",
+                title=f"🎵 {t_title[:65]}",
+                description=" • ".join(desc_parts),
+                thumbnail_url=tr.get("thumbnail"),
+                input_message_content=InputTextMessageContent(
+                    f"🎵 <b>{html.escape(t_title[:120])}</b>\n"
+                    f"▫️ <b>کانال/خواننده:</b> {html.escape(t_artist[:60])}"
+                    + (f" | <b>مدت:</b> {t_dur}" if t_dur else "")
+                    + "\n\n<i>روی دکمه زیر بزنید تا فایل MP3 جایگزین این پیام شود:</i>",
+                    parse_mode=ParseMode.HTML,
+                ),
+                reply_markup=InlineKeyboardMarkup(kb_rows),
+            )
+        )
+
+    if not results:
+        results.append(
+            InlineQueryResultArticle(
+                id="inline_empty",
+                title="❌ نتیجه‌ای پیدا نشد",
+                description=f"عبارت دیگری برای «{query_text[:40]}» امتحان کنید.",
+                input_message_content=InputTextMessageContent(f"❌ نتیجه‌ای برای «{query_text}» پیدا نشد."),
+            )
+        )
+
+    try:
+        await iq.answer(results[:10], cache_time=10, is_personal=True)
+    except Exception as e:
+        logger.debug("Inline search answer failed: %s", e)
+
+
+async def fulfill_inline_download(
+    token: str,
+    inline_message_id: str,
+    user,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Download an inline selection, obtain a permanent file_id, cache it, and swap the inline message in place."""
+    if not inline_message_id or inline_message_id in inline_inflight:
+        return
+    sess = inline_sessions.get(token)
+    if not sess:
+        try:
+            await context.bot.edit_message_text(
+                inline_message_id=inline_message_id,
+                text="⚠️ <i>مهلت این درخواست Inline تمام شده است.</i>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+        return
+
+    user_id = user.id if user else sess.get("owner_id", 0)
+    allowed, reason = analytics.check_user_quota(user_id, is_admin=is_bot_admin(user))
+    if not allowed:
+        try:
+            await context.bot.edit_message_text(
+                inline_message_id=inline_message_id,
+                text=reason,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+        return
+
+    inline_inflight.add(inline_message_id)
+    dir_path = None
+    bot_username = context.bot.username or ""
+    deep_kb = (
+        InlineKeyboardMarkup([[InlineKeyboardButton("🤖 استارت ربات و دریافت فایل", url=f"https://t.me/{bot_username}?start=dl_{token}")]])
+        if bot_username
+        else None
+    )
+
+    try:
+        t_url = sess["url"]
+        platform = sess.get("platform") or detect_platform(t_url)
+        act = sess.get("action") or "audio"
+        res_v = sess.get("resolution")
+
+        try:
+            await context.bot.edit_message_text(
+                inline_message_id=inline_message_id,
+                text=f"⏳ <b>در حال دانلود از {html.escape(platform)}...</b>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
+        sem = get_download_semaphore()
+        async with sem:
+            if act == "audio":
+                dl_res = await downloader.download_audio(t_url)
+            else:
+                dl_res = await downloader.download_media(t_url, resolution=res_v)
+
+        dir_path = dl_res.get("dir_path")
+        file_path = dl_res.get("file_path")
+        if not file_path or not Path(file_path).exists():
+            raise DownloaderError("فایلی برای ارسال آماده نشد.")
+
+        filesize_mb = float(dl_res.get("filesize_mb") or (Path(file_path).stat().st_size / (1024 * 1024)))
+        if filesize_mb > 49.0 and not config.LOCAL_BOT_API_URL:
+            await context.bot.edit_message_text(
+                inline_message_id=inline_message_id,
+                text=(
+                    f"📦 <b>حجم فایل ({filesize_mb:.1f} MB) برای جایگزینی مستقیم Inline زیاد است.</b>\n"
+                    f"برای دریافت تک‌پارت (تا ۲ گیگابایت) روی دکمه زیر بزنید:"
+                ),
+                reply_markup=deep_kb,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        media_type = "audio" if act == "audio" else dl_res.get("type", "video")
+        title = dl_res.get("title") or sess.get("title") or "Media"
+        uploader = dl_res.get("uploader") or sess.get("artist") or platform
+        duration = int(dl_res.get("duration") or 0)
+        thumb_file = dl_res.get("thumb_file")
+
+        # Determine staging chat to upload file and capture Telegram file_id
+        staging_chat_id = None
+        if CACHE_CHAT_ID and CACHE_CHAT_ID.lstrip("-").isdigit():
+            staging_chat_id = int(CACHE_CHAT_ID)
+        elif user_id:
+            staging_chat_id = user_id
+
+        if not staging_chat_id:
+            raise DownloaderError("برای ارسال Inline ابتدا یک‌بار ربات را در پیوی استارت کنید.")
+
+        thumb_fh = open(thumb_file, "rb") if (thumb_file and Path(thumb_file).exists()) else None
+        staged_msg = None
+        try:
+            with open(file_path, "rb") as fh:
+                if media_type == "audio":
+                    staged_msg = await context.bot.send_audio(
+                        chat_id=staging_chat_id,
+                        audio=fh,
+                        thumbnail=thumb_fh,
+                        title=title,
+                        performer=uploader,
+                        duration=duration or None,
+                        disable_notification=True,
+                        read_timeout=300,
+                        write_timeout=300,
+                    )
+                elif media_type == "photo":
+                    staged_msg = await context.bot.send_photo(
+                        chat_id=staging_chat_id,
+                        photo=fh,
+                        disable_notification=True,
+                        read_timeout=300,
+                        write_timeout=300,
+                    )
+                else:
+                    staged_msg = await context.bot.send_video(
+                        chat_id=staging_chat_id,
+                        video=fh,
+                        thumbnail=thumb_fh,
+                        duration=duration or None,
+                        supports_streaming=True,
+                        disable_notification=True,
+                        read_timeout=300,
+                        write_timeout=300,
+                    )
+        except Exception as stage_err:
+            err_l = str(stage_err).lower()
+            if any(k in err_l for k in ("forbidden", "can't initiate", "bot was blocked", "chat not found")):
+                await context.bot.edit_message_text(
+                    inline_message_id=inline_message_id,
+                    text=(
+                        "🤖 <b>برای ارسال فایل در حالت Inline، ابتدا یک‌بار ربات را استارت کنید</b> "
+                        "(یا روی دکمه زیر بزنید تا فایل مستقیم برایتان ارسال شود):"
+                    ),
+                    reply_markup=deep_kb,
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            raise
+        finally:
+            if thumb_fh:
+                thumb_fh.close()
+
+        # Delete temporary staging copy in user's DM (keep file_id cached)
+        if staged_msg and staging_chat_id == user_id and not CACHE_CHAT_ID:
+            try:
+                await context.bot.delete_message(chat_id=staging_chat_id, message_id=staged_msg.message_id)
+            except Exception:
+                pass
+
+        # Extract file_id & swap inline message media in place
+        dur_str = format_duration(duration)
+        dur_line = f"\n▫️ <b>مدت زمان:</b> {dur_str}" if dur_str else ""
+        if media_type == "audio" and staged_msg and staged_msg.audio:
+            fid = staged_msg.audio.file_id
+            analytics.save_media_cache(f"audio:{t_url}", "audio", fid, title=title, performer=uploader, duration=duration, platform=platform)
+            cap = (
+                f"{format_media_caption_title(title, '🎵')}\n\n"
+                f"▫️ <b>خواننده:</b> {html.escape(uploader)}\n"
+                f"▫️ <b>پلتفرم:</b> {html.escape(platform)}{dur_line}"
+            )
+            await context.bot.edit_message_media(
+                inline_message_id=inline_message_id,
+                media=InputMediaAudio(media=fid, caption=cap, parse_mode=ParseMode.HTML, title=title, performer=uploader, duration=duration or None),
+            )
+        elif media_type == "photo" and staged_msg and staged_msg.photo:
+            fid = staged_msg.photo[-1].file_id
+            analytics.save_media_cache(f"photo:{t_url}", "photo", fid, title=title, performer=platform, platform=platform)
+            cap = f"{format_media_caption_title(title, '🖼️')}\n\n▫️ <b>پلتفرم:</b> {html.escape(platform)}"
+            await context.bot.edit_message_media(
+                inline_message_id=inline_message_id,
+                media=InputMediaPhoto(media=fid, caption=cap, parse_mode=ParseMode.HTML),
+            )
+        elif staged_msg and staged_msg.video:
+            fid = staged_msg.video.file_id
+            analytics.save_media_cache(f"video:{t_url}", "video", fid, title=title, performer=platform, duration=duration, platform=platform)
+            cap = f"{format_media_caption_title(title, '🎬')}\n\n▫️ <b>پلتفرم:</b> {html.escape(platform)}{dur_line}"
+            await context.bot.edit_message_media(
+                inline_message_id=inline_message_id,
+                media=InputMediaVideo(media=fid, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True),
+            )
+
+        analytics.track_download(user_id, platform, media_type)
+        analytics.record_user_daily_usage(user_id, filesize_mb)
+
+    except Exception as e:
+        logger.warning("Inline download fulfillment failed: %s", e)
+        try:
+            await context.bot.edit_message_text(
+                inline_message_id=inline_message_id,
+                text=f"❌ <b>خطا در دانلود Inline:</b>\n<code>{html.escape(str(e)[:250])}</code>",
+                reply_markup=deep_kb,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+    finally:
+        inline_inflight.discard(inline_message_id)
+        if dir_path:
+            downloader.cleanup(dir_path)
+
+
+async def chosen_inline_result_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Auto-trigger inline download immediately when Inline Feedback is enabled in BotFather."""
+    cir = update.chosen_inline_result
+    if not cir or not cir.inline_message_id or not cir.result_id:
+        return
+    if cir.result_id.startswith("il_"):
+        token = cir.result_id[3:]
+        asyncio.create_task(
+            fulfill_inline_download(token, cir.inline_message_id, cir.from_user, context)
+        )
+
+
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Extract links from user messages and trigger media download."""
     message = update.message
@@ -1877,6 +3314,38 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     text = message.text.strip()
+
+    # Check if admin is entering a custom numeric value for /panel settings
+    user = update.effective_user
+    if user and user.id in admin_pending_input and is_bot_admin(user):
+        s_key = admin_pending_input.pop(user.id)
+        try:
+            num_val = float(text.replace(",", ".").strip())
+            if num_val < 0:
+                raise ValueError("negative")
+            if s_key in ("daily_download_limit", "user_cooldown_seconds", "max_concurrent_downloads"):
+                save_v = int(round(num_val))
+                if s_key == "max_concurrent_downloads":
+                    save_v = max(1, min(10, save_v))
+                analytics.set_setting(s_key, save_v)
+                if s_key == "max_concurrent_downloads":
+                    get_download_semaphore()
+            else:
+                analytics.set_setting(s_key, round(num_val, 1))
+            p_text, p_kb = build_admin_panel_view()
+            await message.reply_text(
+                f"✅ مقدار جدید ذخیره شد!\n\n{p_text}",
+                reply_markup=p_kb,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        except Exception:
+            await message.reply_text(
+                "⚠️ لطفاً فقط یک عدد معتبر (۰ یا بیشتر) ارسال کنید. برای لغو دوباره /panel بزنید.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
     urls = find_urls(text)
     if not urls:
         return
@@ -1884,11 +3353,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     target_url = urls[0]
     platform = detect_platform(target_url)
 
-    # Completely ignore X / Twitter links
-    if is_twitter_url(target_url) or platform == "X (Twitter)":
-        return
+    # X (Twitter) links are fully supported with rich Quote, Reply, Video, Photo & Text cards
 
     if not await check_user_auth(update, context):
+        return
+
+    if not await check_user_download_quota(update, context):
         return
 
     # Anti-spam cooldown check
@@ -1909,6 +3379,62 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             or any(v_kw in clean_url_lower for v_kw in ("/reel/", "/reels/", "/tv/", "/video/", "/watch", "v.redd.it", "tiktok.com", "youtu", "/shorts/"))
         )
     )
+
+    # Handle direct Instagram Story links (/stories/<username>/...)
+    if is_instagram_story_url(target_url):
+        st_user = extract_instagram_story_username(target_url)
+        if st_user:
+            status_msg = await message.reply_text(
+                f"📸 <b>در حال دریافت استوری‌های فعال @{html.escape(st_user)}...</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            sender_id = update.effective_user.id if update.effective_user else message.chat.id
+            await execute_download(
+                chat_id=message.chat.id,
+                status_msg=status_msg,
+                target_url=target_url,
+                platform="Instagram",
+                action="media",
+                context=context,
+                owner_id=sender_id,
+                chat_username=getattr(message.chat, "username", None) or getattr(update.effective_user, "username", None),
+            )
+            return
+
+    # Smart Paginated Playlist / Album Picker (Spotify Playlists/Albums & YouTube Playlists)
+    is_pl_link = is_youtube_playlist_url(target_url)
+    resolved_pl_url = target_url
+    if not is_pl_link and is_spotify_url(target_url):
+        if is_spotify_collection_url(target_url):
+            is_pl_link = True
+        else:
+            resolved_pl_url = await asyncio.to_thread(resolve_spotify_url, target_url)
+            is_pl_link = is_spotify_collection_url(resolved_pl_url)
+
+    if is_pl_link:
+        pl_status = await message.reply_text(
+            f"📋 <b>در حال دریافت لیست ترک‌های {html.escape(platform)}...</b>",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            pl_data = await downloader.get_playlist_tracks(resolved_pl_url, max_items=80)
+            pl_id = uuid.uuid4().hex[:8]
+            sender_id = update.effective_user.id if update.effective_user else message.chat.id
+            playlist_sessions[pl_id] = {
+                **pl_data,
+                "owner_id": sender_id,
+                "chat_id": message.chat.id,
+                "time": time.time(),
+            }
+            cleanup_expired_sessions()
+            pl_text, pl_kb = build_playlist_page(pl_id, page=0)
+            await pl_status.edit_text(pl_text, reply_markup=pl_kb, parse_mode=ParseMode.HTML)
+        except Exception as pl_err:
+            await pl_status.edit_text(
+                f"❌ <b>خطا در خواندن پلی‌لیست:</b>\n<code>{html.escape(str(pl_err))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        return
 
     # Show quality selection keyboard for YouTube videos
     if platform == "YouTube" and not is_profile_link:
@@ -1974,8 +3500,10 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         status_text = f"🎬 <b>در حال دریافت ویدیو از {html.escape(platform)}...</b>"
     elif link_type == "image":
         status_text = f"⚡ <b>در حال دریافت تصویر از {html.escape(platform)}...</b>"
-    elif link_type == "audio":
-        status_text = f"⏳ <b>در حال استخراج صوت از {html.escape(platform)}...</b>"
+    elif platform == "Spotify":
+        status_text = "🎵 <b>در حال خواندن اطلاعات آهنگ از Spotify و دریافت از YouTube Music...</b>"
+    elif platform == "SoundCloud" or link_type == "audio":
+        status_text = f"🎵 <b>در حال دریافت آهنگ از {html.escape(platform)}...</b>"
     elif link_type == "document":
         status_text = f"📦 <b>در حال دانلود فایل از {html.escape(platform)}...</b>"
     elif link_type == "article":
@@ -1988,12 +3516,13 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         parse_mode=ParseMode.HTML,
     )
     sender_id = update.effective_user.id if update.effective_user else message.chat.id
+    dispatch_action = "audio" if (not is_profile_link and (platform in ("Spotify", "SoundCloud") or link_type == "audio")) else "media"
     await execute_download(
         chat_id=message.chat.id,
         status_msg=status_msg,
         target_url=target_url,
         platform=platform,
-        action="media",
+        action=dispatch_action,
         context=context,
         owner_id=sender_id,
         chat_username=getattr(message.chat, "username", None) or getattr(update.effective_user, "username", None),
@@ -2019,7 +3548,193 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await query.answer(f"لطفاً ابتدا عضو کانال {channel_name} شوید و دوباره امتحان کنید.", show_alert=True)
         return
 
+    # Inline Mode callback works without chat object, handle before check_user_auth's group checks
+    if data.startswith("il:go:"):
+        tok = data.split(":", 2)[2]
+        if not is_inline_mode_enabled() and not is_bot_admin(user):
+            await query.answer("🔴 حالت Inline غیرفعال است.", show_alert=True)
+            return
+        if not query.inline_message_id:
+            await query.answer("⚠️ شناسه پیام Inline یافت نشد.", show_alert=True)
+            return
+        await query.answer("⏳ دانلود شروع شد...")
+        asyncio.create_task(fulfill_inline_download(tok, query.inline_message_id, user, context))
+        return
+
     if not await check_user_auth(update, context):
+        return
+
+    # Admin Panel & Group Management callbacks (adm:*)
+    if data.startswith("adm:"):
+        if not is_bot_admin(user):
+            await query.answer("⛔ این پنل مخصوص ادمین ربات است.", show_alert=True)
+            return
+        parts = data.split(":")
+        sub = parts[1] if len(parts) > 1 else "main"
+        if sub == "noop":
+            await query.answer()
+            return
+        if sub == "main":
+            admin_pending_input.pop(user_id, None)
+            await query.answer()
+            p_text, p_kb = build_admin_panel_view()
+            try:
+                await query.edit_message_text(p_text, reply_markup=p_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        if sub == "set" and len(parts) >= 3:
+            s_key = parts[2]
+            await query.answer()
+            s_text, s_kb = build_setting_menu_view(s_key)
+            await query.edit_message_text(s_text, reply_markup=s_kb, parse_mode=ParseMode.HTML)
+            return
+        if sub == "apply" and len(parts) >= 4:
+            s_key, s_val = parts[2], parts[3]
+            analytics.set_setting(s_key, s_val)
+            if s_key == "max_concurrent_downloads":
+                get_download_semaphore()
+            await query.answer("✅ تنظیمات ذخیره شد!")
+            p_text, p_kb = build_admin_panel_view()
+            try:
+                await query.edit_message_text(p_text, reply_markup=p_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        if sub == "custom" and len(parts) >= 3:
+            s_key = parts[2]
+            meta = ADMIN_SETTING_META.get(s_key)
+            if meta:
+                admin_pending_input[user_id] = s_key
+                await query.answer()
+                await query.edit_message_text(
+                    f"✏️ <b>مقدار دلخواه برای {meta['label']}</b>\n\n"
+                    f"لطفاً عدد مورد نظر خود را (بر حسب {meta['unit']}؛ عدد <code>0</code> برای نامحدود) در پیام بعدی بفرستید:",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data="adm:main")]]),
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+        if sub == "toggle" and len(parts) >= 3:
+            s_key = parts[2]
+            cur = analytics.get_setting_bool(s_key, s_key in ("inline_enabled", "premium_emojis"))
+            analytics.set_setting(s_key, not cur)
+            await query.answer("✅ وضعیت تغییر کرد!")
+            p_text, p_kb = build_admin_panel_view()
+            try:
+                await query.edit_message_text(p_text, reply_markup=p_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        if sub == "groups":
+            pg = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+            await query.answer()
+            g_text, g_kb = build_groups_menu_view(pg)
+            try:
+                await query.edit_message_text(g_text, reply_markup=g_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        if sub == "gtog" and len(parts) >= 4:
+            try:
+                target_cid = int(parts[2])
+                pg = int(parts[3]) if parts[3].isdigit() else 0
+                new_st = analytics.toggle_group_enabled(target_cid)
+                await query.answer("🟢 گروه فعال شد!" if new_st else "🔴 گروه غیرفعال شد!")
+                g_text, g_kb = build_groups_menu_view(pg)
+                await query.edit_message_text(g_text, reply_markup=g_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                await query.answer("خطا در تغییر وضعیت گروه.", show_alert=True)
+            return
+        return
+
+    # Paginated Playlist / Album callbacks (pl:*)
+    if data.startswith("pl:"):
+        parts = data.split(":")
+        sub = parts[1] if len(parts) > 1 else ""
+        pl_id = parts[2] if len(parts) > 2 else ""
+        if sub == "noop":
+            await query.answer()
+            return
+        pl_sess = playlist_sessions.get(pl_id)
+        if not pl_sess:
+            await query.answer("⚠️ مهلت این لیست تمام شده است.", show_alert=True)
+            return
+        owner_id = pl_sess.get("owner_id")
+        if owner_id and user_id != owner_id and not is_bot_admin(user):
+            await query.answer("⛔ فقط فرستنده لینک یا ادمین می‌تواند از این لیست انتخاب کند.", show_alert=True)
+            return
+        if sub == "close":
+            playlist_sessions.pop(pl_id, None)
+            await query.answer("بسته شد.")
+            try:
+                await query.edit_message_text("📋 <i>لیست پلی‌لیست بسته شد.</i>", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        if sub == "pg" and len(parts) >= 4 and parts[3].isdigit():
+            pg = int(parts[3])
+            await query.answer()
+            pl_text, pl_kb = build_playlist_page(pl_id, page=pg)
+            try:
+                await query.edit_message_text(pl_text, reply_markup=pl_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        if sub == "dl" and len(parts) >= 4 and parts[3].isdigit():
+            t_idx = int(parts[3])
+            tracks = pl_sess.get("tracks") or []
+            if t_idx < 0 or t_idx >= len(tracks):
+                await query.answer("ترک یافت نشد.", show_alert=True)
+                return
+            if not await check_user_download_quota(update, context):
+                return
+            tr = tracks[t_idx]
+            t_url = tr["url"]
+            t_plat = pl_sess.get("platform") or detect_platform(t_url)
+            await query.answer(f"⏳ {tr['title'][:30]}")
+
+            if t_plat == "YouTube":
+                sid = uuid.uuid4().hex[:8]
+                url_sessions[sid] = {
+                    "url": t_url,
+                    "platform": "YouTube",
+                    "time": time.time(),
+                    "user_id": update.effective_chat.id,
+                    "owner_id": user_id,
+                }
+                cleanup_expired_sessions()
+                yt_kb = InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton("🎬 480p", callback_data=f"dl:res480:{sid}"),
+                        InlineKeyboardButton("🎬 720p", callback_data=f"dl:res720:{sid}"),
+                        InlineKeyboardButton("🎬 1080p", callback_data=f"dl:res1080:{sid}"),
+                    ],
+                    [
+                        InlineKeyboardButton("🎵 صوت MP3", callback_data=f"dl:aud:{sid}"),
+                        InlineKeyboardButton("❌ لغو", callback_data=f"dl:can:{sid}"),
+                    ],
+                ])
+                await query.message.reply_text(
+                    f"🎬 <b>{html.escape(tr['title'][:100])}</b>\n\nکیفیت دلخواه خود را انتخاب کنید:",
+                    reply_markup=yt_kb,
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                st_msg = await query.message.reply_text(
+                    f"🎵 <b>در حال دریافت «{html.escape(tr['title'][:70])}» از Spotify...</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+                await execute_download(
+                    chat_id=update.effective_chat.id,
+                    status_msg=st_msg,
+                    target_url=t_url,
+                    platform=t_plat,
+                    action="audio",
+                    context=context,
+                    owner_id=user_id,
+                    chat_username=getattr(update.effective_chat, "username", None) or getattr(user, "username", None),
+                )
+            return
         return
 
     # Show Changelog (Admin only)
@@ -2103,6 +3818,48 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await query.edit_message_text("🛑 <b>دانلود توسط کاربر لغو شد.</b>", parse_mode=ParseMode.HTML)
         except Exception:
             pass
+        return
+
+    # 4.8. Twitter/X Video Quality Picker button: twq:<session_id>
+    if data.startswith("twq:"):
+        sid = data.split(":", 1)[1]
+        sess = url_sessions.get(sid)
+        if not sess:
+            await query.answer("⚠️ مهلت این لینک تمام شده است.", show_alert=True)
+            return
+        variants = sess.get("video_variants") or []
+        await query.answer()
+        q_rows = []
+        btn_row = []
+        seen_lbl = set()
+        for v in variants[:4]:
+            h = v.get("height") or 0
+            lbl = v.get("label") or (f"{h}p" if h else "HD")
+            if lbl in seen_lbl:
+                continue
+            seen_lbl.add(lbl)
+            res_target = h if h > 0 else 720
+            btn_row.append(InlineKeyboardButton(f"🎬 {lbl}", callback_data=f"dl:res{res_target}:{sid}"))
+            if len(btn_row) == 3:
+                q_rows.append(btn_row)
+                btn_row = []
+        if btn_row:
+            q_rows.append(btn_row)
+        if not q_rows:
+            q_rows.append([
+                InlineKeyboardButton("🎬 480p", callback_data=f"dl:res480:{sid}"),
+                InlineKeyboardButton("🎬 720p", callback_data=f"dl:res720:{sid}"),
+                InlineKeyboardButton("🎬 1080p", callback_data=f"dl:res1080:{sid}"),
+            ])
+        q_rows.append([
+            InlineKeyboardButton("🎵 صوت MP3", callback_data=f"dl:aud:{sid}"),
+            InlineKeyboardButton("❌ لغو", callback_data=f"dl:can:{sid}"),
+        ])
+        await query.message.reply_text(
+            f"{ui_icon('x')} <b>انتخاب کیفیت ویدیو توییتر (X)</b>\n\nکیفیت دلخواه خود را انتخاب کنید:",
+            reply_markup=InlineKeyboardMarkup(q_rows),
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     # 5. Download Buttons: format -> dl:<action>:<session_id> or doc_<session_id>
@@ -2251,6 +4008,8 @@ async def audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     """Handle /mp3 and /audio commands to directly extract MP3."""
     if not await check_user_auth(update, context):
         return
+    if not await check_user_download_quota(update, context):
+        return
 
     message = update.message
     if not message:
@@ -2277,13 +4036,13 @@ async def audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     target_url = urls[0]
     platform = detect_platform(target_url)
 
-    if is_twitter_url(target_url) or platform == "X (Twitter)":
-        return
+    # Twitter/X supported
 
     status_msg = await message.reply_text(
         f"⏳ در حال استخراج صوت MP3 از <b>{html.escape(platform)}</b>...",
         parse_mode=ParseMode.HTML,
     )
+    sender_id = update.effective_user.id if update.effective_user else message.chat.id
     await execute_download(
         chat_id=message.chat.id,
         status_msg=status_msg,
@@ -2291,12 +4050,16 @@ async def audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         platform=platform,
         action="audio",
         context=context,
+        owner_id=sender_id,
+        chat_username=getattr(message.chat, "username", None) or getattr(update.effective_user, "username", None),
     )
 
 
 async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /profile, /pfp, and /avatar commands to download HD profile pictures."""
     if not await check_user_auth(update, context):
+        return
+    if not await check_user_download_quota(update, context):
         return
 
     message = update.message
@@ -2339,8 +4102,7 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     platform, username, canonical_url = parsed
     target_url = canonical_url or query_str
 
-    if is_twitter_url(target_url) or platform == "X (Twitter)":
-        return
+    # Twitter/X supported
 
     status_msg = await message.reply_text(
         f"👤 <b>در حال دریافت عکس پروفایل @{html.escape(username)} از {html.escape(platform)}...</b>",
@@ -2406,15 +4168,17 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     latency_ms = int((time.time() - start_time) * 1000)
 
     sem = get_download_semaphore()
-    active_downloads = MAX_CONCURRENT_DOWNLOADS - sem._value if sem else 0
+    cur_max_conc = get_max_concurrent_downloads()
+    cur_cooldown = get_user_cooldown_seconds()
+    active_downloads = cur_max_conc - sem._value if sem else 0
 
     ping_text = (
         "🏓 <b>پونگ! وضعیت سرور: آنلاین</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"⚡ <b>پینگ:</b> <code>{latency_ms} ms</code>\n"
         f"⏱️ <b>آپتایم:</b> <code>{analytics.format_uptime()}</code>\n"
-        f"🔄 <b>دانلودهای فعال:</b> <code>{max(0, active_downloads)} / {MAX_CONCURRENT_DOWNLOADS}</code>\n"
-        f"🛡️ <b>محدودیت اسپم:</b> <code>{USER_COOLDOWN_SECONDS} ثانیه</code>"
+        f"🔄 <b>دانلودهای فعال:</b> <code>{max(0, active_downloads)} / {cur_max_conc}</code>\n"
+        f"🛡️ <b>محدودیت اسپم:</b> <code>{cur_cooldown} ثانیه</code>"
     )
     keyboard = InlineKeyboardMarkup([
         [
@@ -2636,6 +4400,7 @@ async def post_init(application: Application) -> None:
     """Register bot commands in Telegram's native command menu."""
     commands = [
         BotCommand("start", "شروع و منوی اصلی"),
+        BotCommand("story", "دانلود استوری اینستاگرام"),
         BotCommand("pfp", "دانلود عکس پروفایل HD"),
         BotCommand("mp3", "استخراج فایل صوتی MP3"),
         BotCommand("stop", "توقف دانلودهای فعال"),
@@ -2779,14 +4544,21 @@ def main():
     app.add_handler(CommandHandler("pfp", profile_command))
     app.add_handler(CommandHandler("profile", profile_command))
     app.add_handler(CommandHandler("avatar", profile_command))
+    app.add_handler(CommandHandler("story", story_command))
+    app.add_handler(CommandHandler("stories", story_command))
+    app.add_handler(CommandHandler("panel", panel_command))
+    app.add_handler(CommandHandler("settings", panel_command))
 
+    app.add_handler(InlineQueryHandler(inline_query_handler))
+    app.add_handler(ChosenInlineResultHandler(chosen_inline_result_handler))
+    app.add_handler(ChatMemberHandler(my_chat_member_handler, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(button_callback_handler))
     app.add_handler(MessageHandler(filters.Document.ALL & ~filters.COMMAND, admin_document_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_error_handler(global_error_handler)
 
     print(f"✅ Bot is running! Admin: {ADMIN_USERNAME}")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
