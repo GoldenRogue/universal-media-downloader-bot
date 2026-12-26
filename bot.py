@@ -1992,7 +1992,7 @@ async def execute_download(
                                     else:
                                         c_cap = None
                                     im_kwargs = {"media": fh, "caption": c_cap, "parse_mode": ParseMode.HTML if c_cap else None}
-                                    if c_cap and caption_above:
+                                    if caption_above:
                                         im_kwargs["show_caption_above_media"] = True
                                     if itm.get("type") in ("video", "gif"):
                                         try:
