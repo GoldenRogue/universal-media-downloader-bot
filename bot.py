@@ -1988,7 +1988,7 @@ async def execute_download(
                                     elif c_idx > 0 and i_idx == 0:
                                         s_n = c_idx * 10 + 1
                                         e_n = s_n + len(c_items) - 1
-                                        c_cap = f"<blockquote>📸 ادامه تصاویر ({s_n} تا {e_n} از {len(capped)})</blockquote>\n{strip_tg_emojis(bot_sig)}"
+                                        c_cap = f"<blockquote>📸 ادامه تصاویر ({s_n} تا {e_n} از {len(capped)})</blockquote>"
                                     else:
                                         c_cap = None
                                     im_kwargs = {"media": fh, "caption": c_cap, "parse_mode": ParseMode.HTML if c_cap else None}
@@ -2164,15 +2164,15 @@ async def execute_download(
                         clean_primary = [x for x in (primary or []) if _tw_media_key(x) not in sec_keys]
                         return clean_primary, list(secondary or [])
 
-                    # Layout 1: Reply-Tweet
-                    # - If ONLY one tweet has media -> 1 single message.
-                    # - If BOTH tweets have distinct media -> 2 reply-linked messages so each media stays with its own tweet.
+                    center_pad = "\u2800" * 10
+
+                    # Layout 1: Reply-Tweet (no bot signature)
                     if parent_info:
                         p_header = _tw_author_line(parent_info["author_name"], parent_info["author_handle"], "user")
                         p_body = html.escape(parent_info["text"][:300]) if parent_info.get("text") else ""
                         p_media_raw = parent_info.get("media") or []
                         clean_main_media, clean_p_media = _dedupe_media_pair(main_media, p_media_raw)
-                        arrow_sep = f"   {ui_icon('arrow')}"
+                        arrow_sep = f"{center_pad}{ui_icon('arrow')}"
                         reply_quote = _tw_quote_block(tweet_text, author_name, author_handle, max_len=340)
 
                         if clean_p_media and clean_main_media:
@@ -2180,12 +2180,9 @@ async def execute_download(
                             p_msg_id = await _send_tw_unit(p_cap, clean_p_media, caption_above=True)
                             r_header = _tw_author_line(author_name, author_handle, "user")
                             r_body = html.escape(tweet_text[:500]) if tweet_text else ""
-                            r_parts = [r_header]
-                            if r_body:
-                                r_parts.append(r_body)
-                            r_parts.append(bot_sig)
+                            r_cap = f"{r_header}\n\n{r_body}" if r_body else r_header
                             await _send_tw_unit(
-                                "\n\n".join(r_parts),
+                                r_cap,
                                 clean_main_media,
                                 caption_above=True,
                                 reply_to_id=p_msg_id,
@@ -2198,53 +2195,55 @@ async def execute_download(
                                 parts_txt.append(p_body)
                             parts_txt.append(arrow_sep)
                             parts_txt.append(reply_quote)
-                            parts_txt.append(bot_sig)
-                            await _send_tw_unit("\n\n".join(parts_txt), single_media, caption_above=True, kb=tw_kb)
+                            # If parent has media & reply is text -> media on top (caption_above=False); else caption_above=True
+                            cap_above = bool(clean_main_media)
+                            await _send_tw_unit("\n\n".join(parts_txt), single_media, caption_above=cap_above, kb=tw_kb)
 
-                    # Layout 2: Quote-Tweet
-                    # - If ONLY one tweet has media -> 1 single message.
-                    # - If BOTH tweets have distinct media -> 2 reply-linked messages (Quoted tweet + its media, then Quoting tweet replied to it + its media).
+                    # Layout 2: Quote-Tweet (Original tweet ALWAYS first -> centered 🔁 -> Quoting tweet second; no bot signature)
                     elif quote_info:
                         q_media_raw = quote_info.get("media") or []
                         clean_main_media, clean_q_media = _dedupe_media_pair(main_media, q_media_raw)
                         top_header = _tw_author_line(author_name, author_handle, "user")
                         top_body = html.escape(tweet_text[:300]) if tweet_text else ""
+                        main_block = f"{top_header}\n\n{top_body}" if top_body else top_header
                         quoted_block = _tw_quote_block(
                             quote_info.get("text", ""),
                             quote_info.get("author_name", "X User"),
                             quote_info.get("author_handle", ""),
                             max_len=340,
                         )
+                        retweet_sep = f"{center_pad}🔁"
 
                         if clean_main_media and clean_q_media:
+                            # Both have distinct media -> 2 reply-linked messages so each media stays with its own tweet
                             q_msg_id = await _send_tw_unit(quoted_block, clean_q_media, caption_above=True)
-                            m_parts = [top_header]
-                            if top_body:
-                                m_parts.append(top_body)
-                            m_parts.append(bot_sig)
                             await _send_tw_unit(
-                                "\n\n".join(m_parts),
+                                main_block,
                                 clean_main_media,
                                 caption_above=True,
                                 reply_to_id=q_msg_id,
                                 kb=tw_kb,
                             )
+                        elif clean_main_media:
+                            # Original tweet is text-only (TOP) -> centered 🔁 -> Quoting tweet (BOTTOM) right above its media
+                            parts_txt = [quoted_block, retweet_sep, main_block]
+                            await _send_tw_unit("\n\n".join(parts_txt), clean_main_media, caption_above=True, kb=tw_kb)
+                        elif clean_q_media:
+                            # Original tweet has photo/video (standard Telegram media on TOP) -> Original text -> centered 🔁 -> Quoting tweet
+                            parts_txt = [quoted_block, retweet_sep, main_block]
+                            await _send_tw_unit("\n\n".join(parts_txt), clean_q_media, caption_above=False, kb=tw_kb)
                         else:
-                            single_media = clean_q_media or clean_main_media
-                            parts_txt = [top_header]
-                            if top_body:
-                                parts_txt.append(top_body)
-                            parts_txt.append(quoted_block)
-                            parts_txt.append(bot_sig)
-                            await _send_tw_unit("\n\n".join(parts_txt), single_media, caption_above=True, kb=tw_kb)
+                            # Both text-only
+                            parts_txt = [quoted_block, retweet_sep, main_block]
+                            await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
 
-                    # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — bot_sig always at the bottom!)
+                    # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — no bot signature)
                     else:
                         if main_media:
                             icon_k = "x" if (len(main_media) == 1 and main_media[0].get("type") in ("video", "gif")) else "user"
                             body_esc = html.escape(tweet_text[:700]) if tweet_text else ""
                             auth_line = _tw_author_line(author_name, author_handle, icon_k)
-                            cap_parts = [p for p in (body_esc, auth_line, bot_sig) if p]
+                            cap_parts = [p for p in (body_esc, auth_line) if p]
                             full_cap = "\n\n".join(cap_parts)
                             await _send_tw_unit(full_cap, main_media, caption_above=False, kb=tw_kb)
                         else:
@@ -2253,7 +2252,6 @@ async def execute_download(
                             cap_parts = [auth_line]
                             if body_esc:
                                 cap_parts.append(body_esc)
-                            cap_parts.append(bot_sig)
                             full_cap = "\n\n".join(cap_parts)
                             await _send_tw_unit(full_cap, [], caption_above=False, kb=tw_kb)
 
