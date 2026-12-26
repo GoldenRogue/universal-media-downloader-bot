@@ -4867,6 +4867,10 @@ class HealthHandler(BaseHTTPRequestHandler):
             w = int(meta.get("width") or 0)
             h = int(meta.get("height") or 0)
 
+            import json as _json
+            src_js = _json.dumps(meta.get("source_url", "https://x.com"))
+            js_redir = f'<script>window.location.replace({src_js});</script>'
+
             if kind == "video" and meta.get("video_url"):
                 vid_url_esc = html.escape(meta["video_url"], quote=True)
                 img_tag = f'<meta property="og:image" content="{html.escape(img_url, quote=True)}">' if img_url else ""
@@ -4894,8 +4898,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                     + tw_img_tag
                     + f'<meta name="twitter:player:stream" content="{vid_url_esc}">'
                     + '<meta name="twitter:player:stream:content_type" content="video/mp4">'
-                    + f'<meta http-equiv="refresh" content="0;url={src_esc}">'
-                    + f'</head><body><a href="{src_esc}">Open on X</a></body></html>'
+                    + f'</head><body><a href="{src_esc}">Open on X</a>{js_redir}</body></html>'
                 ).encode("utf-8")
             else:
                 dim_tags = ""
@@ -4907,18 +4910,18 @@ class HealthHandler(BaseHTTPRequestHandler):
                 page_html = (
                     "<!doctype html><html><head><meta charset=\"utf-8\">"
                     f"<title>{title_esc or site_esc}</title>"
-                    f'<meta property="og:type" content="article">'
+                    '<meta property="og:type" content="photo">'
                     f'<meta property="og:site_name" content="{site_esc}">'
                     f'<meta property="og:title" content="{title_esc}">'
                     + (f'<meta property="og:description" content="{desc_esc}">' if desc_esc else "")
                     + f'<meta property="og:image" content="{html.escape(img_url, quote=True)}">'
+                    + '<meta property="og:image:type" content="image/jpeg">'
                     + dim_tags
                     + '<meta name="twitter:card" content="summary_large_image">'
                     + f'<meta name="twitter:title" content="{title_esc}">'
                     + (f'<meta name="twitter:description" content="{desc_esc}">' if desc_esc else "")
                     + f'<meta name="twitter:image" content="{html.escape(img_url, quote=True)}">'
-                    + f'<meta http-equiv="refresh" content="0;url={src_esc}">'
-                    + f'</head><body><a href="{src_esc}">Open on X</a></body></html>'
+                    + f'</head><body><a href="{src_esc}">Open on X</a>{js_redir}</body></html>'
                 ).encode("utf-8")
 
             self.send_response(200)
