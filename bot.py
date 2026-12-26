@@ -1991,10 +1991,21 @@ async def execute_download(
                                         c_cap = f"<blockquote>📸 ادامه تصاویر ({s_n} تا {e_n} از {len(capped)})</blockquote>\n{strip_tg_emojis(bot_sig)}"
                                     else:
                                         c_cap = None
+                                    im_kwargs = {"media": fh, "caption": c_cap, "parse_mode": ParseMode.HTML if c_cap else None}
+                                    if c_cap and caption_above:
+                                        im_kwargs["show_caption_above_media"] = True
                                     if itm.get("type") in ("video", "gif"):
-                                        mg.append(InputMediaVideo(media=fh, caption=c_cap, parse_mode=ParseMode.HTML if c_cap else None))
+                                        try:
+                                            mg.append(InputMediaVideo(**im_kwargs))
+                                        except TypeError:
+                                            im_kwargs.pop("show_caption_above_media", None)
+                                            mg.append(InputMediaVideo(**im_kwargs))
                                     else:
-                                        mg.append(InputMediaPhoto(media=fh, caption=c_cap, parse_mode=ParseMode.HTML if c_cap else None))
+                                        try:
+                                            mg.append(InputMediaPhoto(**im_kwargs))
+                                        except TypeError:
+                                            im_kwargs.pop("show_caption_above_media", None)
+                                            mg.append(InputMediaPhoto(**im_kwargs))
                                 cur_rp = ReplyParameters(message_id=anchor_msg_id) if anchor_msg_id else None
                                 sent_grp = await context.bot.send_media_group(
                                     chat_id=chat_id,
@@ -2010,16 +2021,6 @@ async def execute_download(
                             finally:
                                 for h in handles:
                                     h.close()
-                        if kb:
-                            try:
-                                await context.bot.send_message(
-                                    chat_id=chat_id,
-                                    text=f"{ui_icon('sparkle')} گزینه‌های بیشتر:",
-                                    reply_markup=kb,
-                                    parse_mode=ParseMode.HTML,
-                                )
-                            except Exception:
-                                pass
                         return first_sent_id
 
                     # --- Dispatch Twitter Layout ---
@@ -2148,54 +2149,60 @@ async def execute_download(
                             logger.warning("OpenGraph video card send failed (%s); falling back to native video.", og_e)
                             return False
 
-                    # Layout 1: Reply-Tweet (Single native media message with caption_above=True so Media Viewer opens on tap)
+                    def _merge_unique_media(first_list: List[Dict[str, Any]], second_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                        """Merge two media lists into one deduplicated list so Reply/Quote tweets ALWAYS send in a SINGLE message."""
+                        seen_keys = set()
+                        merged = []
+                        for itm in (first_list or []) + (second_list or []):
+                            fp = itm.get("file")
+                            fsize = Path(fp).stat().st_size if (fp and Path(fp).exists()) else 0
+                            key = (
+                                itm.get("direct_url")
+                                or itm.get("thumbnail")
+                                or (f"{itm.get('type')}:{fsize}" if fsize else str(fp))
+                            )
+                            if key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+                            merged.append(itm)
+                        return merged
+
+                    # Layout 1: Reply-Tweet (ALWAYS 1 single native media message with caption_above=True)
                     if parent_info:
                         p_header = _tw_author_line(parent_info["author_name"], parent_info["author_handle"], "user")
-                        p_body = html.escape(parent_info["text"][:320]) if parent_info.get("text") else ""
+                        p_body = html.escape(parent_info["text"][:300]) if parent_info.get("text") else ""
                         p_media = parent_info.get("media") or []
                         arrow_sep = f"   {ui_icon('arrow')}"
-                        reply_quote = _tw_quote_block(tweet_text, author_name, author_handle, max_len=360)
+                        reply_quote = _tw_quote_block(tweet_text, author_name, author_handle, max_len=340)
 
-                        if p_media and main_media:
-                            top_cap = f"{p_header}\n\n{p_body}" if p_body else p_header
-                            await _send_tw_unit(top_cap, p_media, caption_above=True)
-                            bot_cap = f"{arrow_sep}\n{reply_quote}\n\n{bot_sig}"
-                            await _send_tw_unit(bot_cap, main_media, caption_above=True, kb=tw_kb)
-                        else:
-                            active_media = main_media or p_media
-                            parts_txt = [p_header]
-                            if p_body:
-                                parts_txt.append(p_body)
-                            parts_txt.append(arrow_sep)
-                            parts_txt.append(reply_quote)
-                            parts_txt.append(bot_sig)
-                            await _send_tw_unit("\n\n".join(parts_txt), active_media, caption_above=True, kb=tw_kb)
+                        combined_media = _merge_unique_media(p_media, main_media)
+                        parts_txt = [p_header]
+                        if p_body:
+                            parts_txt.append(p_body)
+                        parts_txt.append(arrow_sep)
+                        parts_txt.append(reply_quote)
+                        parts_txt.append(bot_sig)
+                        await _send_tw_unit("\n\n".join(parts_txt), combined_media, caption_above=True, kb=tw_kb)
 
-                    # Layout 2: Quote-Tweet (Single native media message with caption_above=True so Media Viewer opens on tap)
+                    # Layout 2: Quote-Tweet (ALWAYS 1 single native media message with caption_above=True)
                     elif quote_info:
                         q_media = quote_info.get("media") or []
                         top_header = _tw_author_line(author_name, author_handle, "user")
-                        top_body = html.escape(tweet_text[:320]) if tweet_text else ""
+                        top_body = html.escape(tweet_text[:300]) if tweet_text else ""
                         quoted_block = _tw_quote_block(
                             quote_info.get("text", ""),
                             quote_info.get("author_name", "X User"),
                             quote_info.get("author_handle", ""),
-                            max_len=360,
+                            max_len=340,
                         )
 
-                        if main_media and q_media:
-                            cap_top = f"{top_header}\n\n{top_body}" if top_body else top_header
-                            await _send_tw_unit(cap_top, main_media, caption_above=True)
-                            cap_bot = f"{quoted_block}\n\n{bot_sig}"
-                            await _send_tw_unit(cap_bot, q_media, caption_above=True, kb=tw_kb)
-                        else:
-                            active_media = q_media or main_media
-                            parts_txt = [top_header]
-                            if top_body:
-                                parts_txt.append(top_body)
-                            parts_txt.append(quoted_block)
-                            parts_txt.append(bot_sig)
-                            await _send_tw_unit("\n\n".join(parts_txt), active_media, caption_above=True, kb=tw_kb)
+                        combined_media = _merge_unique_media(main_media, q_media)
+                        parts_txt = [top_header]
+                        if top_body:
+                            parts_txt.append(top_body)
+                        parts_txt.append(quoted_block)
+                        parts_txt.append(bot_sig)
+                        await _send_tw_unit("\n\n".join(parts_txt), combined_media, caption_above=True, kb=tw_kb)
 
                     # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — bot_sig always at the bottom!)
                     else:
