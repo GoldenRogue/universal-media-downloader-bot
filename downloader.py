@@ -1636,15 +1636,24 @@ class MediaDownloader:
                                     f.write(chunk)
                         if fpath.exists() and fpath.stat().st_size > 200:
                             thumb_f = self._extract_video_thumbnail(fpath, temp_dir)
+                            v_w = item.get("width")
+                            v_h = item.get("height")
+                            v_dur = int(item.get("duration") or 0)
+                            if not v_w or not v_h or not v_dur:
+                                pw, ph, pdur = self.probe_video_metadata(fpath)
+                                v_w = v_w or pw
+                                v_h = v_h or ph
+                                v_dur = v_dur or pdur
                             return {
                                 "idx": idx,
                                 "type": "gif" if itype == "gif" else "video",
                                 "file": fpath,
-                                "duration": int(item.get("duration") or 0) or self._get_file_duration(fpath),
+                                "direct_url": vid_url,
+                                "duration": v_dur,
                                 "thumbnail": item.get("thumbnail_url"),
                                 "thumb_file": thumb_f,
-                                "width": item.get("width"),
-                                "height": item.get("height"),
+                                "width": v_w,
+                                "height": v_h,
                             }
                 except Exception as ve:
                     logger.debug("Twitter video item %d failed: %s", idx, ve)

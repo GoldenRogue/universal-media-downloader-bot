@@ -209,26 +209,28 @@ PREVIEW_CARDS_DIR.mkdir(parents=True, exist_ok=True)
 preview_cards_store: Dict[str, Dict[str, Any]] = {}
 
 
+def _cleanup_card_files(meta: Optional[Dict[str, Any]]) -> None:
+    if not meta:
+        return
+    for k in ("image_path", "video_path"):
+        p = meta.get(k)
+        if p:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
 def _prune_preview_cards(max_items: int = 200, max_age_sec: int = 172800) -> None:
     """Keep preview card memory and disk usage bounded."""
     now = time.time()
     stale = [cid for cid, meta in preview_cards_store.items() if now - meta.get("created", 0) > max_age_sec]
     for cid in stale:
-        meta = preview_cards_store.pop(cid, None)
-        if meta and meta.get("image_path"):
-            try:
-                Path(meta["image_path"]).unlink(missing_ok=True)
-            except Exception:
-                pass
+        _cleanup_card_files(preview_cards_store.pop(cid, None))
     if len(preview_cards_store) > max_items:
         ordered = sorted(preview_cards_store.items(), key=lambda kv: kv[1].get("created", 0))
         for cid, meta in ordered[: len(preview_cards_store) - max_items]:
-            preview_cards_store.pop(cid, None)
-            if meta.get("image_path"):
-                try:
-                    Path(meta["image_path"]).unlink(missing_ok=True)
-                except Exception:
-                    pass
+            _cleanup_card_files(preview_cards_store.pop(cid, None))
 
 
 def _build_card_collage(photo_paths: List[Path], dest_path: Path) -> tuple:
@@ -314,10 +316,89 @@ def create_twitter_preview_card(
         return None
 
     preview_cards_store[card_id] = {
+        "kind": "photo",
         "site_name": (site_name or "X (Twitter)")[:120],
         "title": (title or "")[:200],
         "description": (description or "")[:350],
         "image_path": str(img_dest),
+        "video_path": "",
+        "video_url": "",
+        "width": w,
+        "height": h,
+        "source_url": source_url or "https://x.com",
+        "created": time.time(),
+    }
+    _prune_preview_cards()
+    return f"{PUBLIC_BASE_URL}/card/{card_id}"
+
+
+OG_VIDEO_MAX_MB = float(os.getenv("OG_VIDEO_MAX_MB", "20.0"))
+
+
+def create_twitter_video_preview_card(
+    site_name: str,
+    title: str,
+    description: str,
+    video_item: Dict[str, Any],
+    source_url: str = "",
+) -> Optional[str]:
+    """
+    Create a hosted OpenGraph video/GIF preview card for unified single-message Telegram playback.
+    Prefers X's direct HTTPS MP4 CDN URL (zero Altare bandwidth), with local /vid/<id>.mp4 fallback.
+    """
+    if not PUBLIC_BASE_URL or not video_item:
+        return None
+
+    card_id = uuid.uuid4().hex[:12]
+    vid_file = Path(video_item["file"]) if video_item.get("file") else None
+    direct_url = (video_item.get("direct_url") or "").strip()
+
+    served_video_url = ""
+    staged_video_path = ""
+    if direct_url.startswith("https://") and ".mp4" in direct_url.lower():
+        served_video_url = direct_url
+    elif vid_file and vid_file.exists():
+        import shutil as _sh
+        v_dest = PREVIEW_CARDS_DIR / f"{card_id}.mp4"
+        try:
+            _sh.copy2(vid_file, v_dest)
+            staged_video_path = str(v_dest)
+            served_video_url = f"{PUBLIC_BASE_URL}/vid/{card_id}.mp4"
+        except Exception as e:
+            logger.debug("Could not stage local preview video: %s", e)
+            return None
+    else:
+        return None
+
+    img_dest = PREVIEW_CARDS_DIR / f"{card_id}.jpg"
+    thumb_src = video_item.get("thumb_file")
+    if thumb_src and Path(thumb_src).exists():
+        _build_card_collage([Path(thumb_src)], img_dest)
+    elif vid_file and vid_file.exists():
+        gen_t = downloader._extract_video_thumbnail(vid_file, PREVIEW_CARDS_DIR)
+        if gen_t and gen_t.exists():
+            try:
+                gen_t.replace(img_dest)
+            except Exception:
+                pass
+
+    w = int(video_item.get("width") or 0)
+    h = int(video_item.get("height") or 0)
+    if (not w or not h) and vid_file and vid_file.exists():
+        pw, ph, _ = downloader.probe_video_metadata(vid_file)
+        w = w or (pw or 1280)
+        h = h or (ph or 720)
+    if not w or not h:
+        w, h = 1280, 720
+
+    preview_cards_store[card_id] = {
+        "kind": "video",
+        "site_name": (site_name or "X (Twitter)")[:120],
+        "title": (title or "")[:200],
+        "description": (description or "")[:350],
+        "image_path": str(img_dest) if img_dest.exists() else "",
+        "video_path": staged_video_path,
+        "video_url": served_video_url,
         "width": w,
         "height": h,
         "source_url": source_url or "https://x.com",
@@ -2008,6 +2089,65 @@ async def execute_download(
                             logger.warning("OpenGraph card send failed (%s); falling back to native media.", og_e)
                             return False
 
+                    async def _send_og_video_card_message(
+                        msg_html: str,
+                        card_site: str,
+                        card_text: str,
+                        video_item: Dict[str, Any],
+                        src_url: str,
+                        kb: Optional[InlineKeyboardMarkup] = None,
+                    ) -> bool:
+                        """Send a SINGLE unified Telegram message with an inline playable Video/GIF OpenGraph card."""
+                        if not PUBLIC_BASE_URL or not video_item:
+                            return False
+                        v_fp = Path(video_item["file"]) if video_item.get("file") else None
+                        if v_fp and v_fp.exists():
+                            v_mb = v_fp.stat().st_size / (1024 * 1024)
+                            if v_mb > OG_VIDEO_MAX_MB:
+                                return False
+                        clean_ct = (card_text or "").strip()
+                        og_title = clean_ct[:180] if clean_ct else card_site
+                        og_desc = clean_ct[180:480] if len(clean_ct) > 180 else ""
+                        card_url = await asyncio.to_thread(
+                            create_twitter_video_preview_card,
+                            card_site,
+                            og_title,
+                            og_desc,
+                            video_item,
+                            src_url,
+                        )
+                        if not card_url:
+                            return False
+                        lp_opts = LinkPreviewOptions(
+                            is_disabled=False,
+                            url=card_url,
+                            prefer_large_media=True,
+                            show_above_text=False,
+                        )
+                        final_kb = _build_og_bot_kb(kb)
+                        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+                        try:
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=msg_html[:4090],
+                                parse_mode=ParseMode.HTML,
+                                link_preview_options=lp_opts,
+                                reply_markup=final_kb,
+                            )
+                            return True
+                        except Exception as og_e:
+                            if "custom_emoji" in str(og_e).lower() or "parse" in str(og_e).lower():
+                                await context.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=strip_tg_emojis(msg_html)[:4090],
+                                    parse_mode=ParseMode.HTML,
+                                    link_preview_options=lp_opts,
+                                    reply_markup=final_kb,
+                                )
+                                return True
+                            logger.warning("OpenGraph video card send failed (%s); falling back to native video.", og_e)
+                            return False
+
                     # Layout 1: Reply-Tweet (Parent on Top -> Arrow -> Reply as Quote + Media)
                     if parent_info:
                         p_header = _tw_author_line(parent_info["author_name"], parent_info["author_handle"], "user")
@@ -2018,15 +2158,20 @@ async def execute_download(
                         main_photos_only = [Path(m["file"]) for m in main_media if m.get("type") == "photo"]
 
                         sent_unified = False
-                        if PUBLIC_BASE_URL and not p_media and main_media and len(main_photos_only) == len(main_media) and len(main_photos_only) <= 4:
+                        if PUBLIC_BASE_URL and not p_media and main_media:
                             r_site = f"👤 {author_name} (@{author_handle})" if author_handle else f"👤 {author_name}"
                             msg_parts = [p_header]
                             if p_body:
                                 msg_parts.append(p_body)
                             msg_parts.append(arrow_sep)
-                            sent_unified = await _send_og_card_message(
-                                "\n\n".join(msg_parts), r_site, tweet_text, main_photos_only, tweet_url, kb=tw_kb
-                            )
+                            if len(main_photos_only) == len(main_media) and len(main_photos_only) <= 4:
+                                sent_unified = await _send_og_card_message(
+                                    "\n\n".join(msg_parts), r_site, tweet_text, main_photos_only, tweet_url, kb=tw_kb
+                                )
+                            elif len(main_media) == 1 and main_media[0].get("type") in ("video", "gif"):
+                                sent_unified = await _send_og_video_card_message(
+                                    "\n\n".join(msg_parts), r_site, tweet_text, main_media[0], tweet_url, kb=tw_kb
+                                )
 
                         if not sent_unified:
                             if main_media:
@@ -2064,21 +2209,31 @@ async def execute_download(
                         q_photos_only = [Path(m["file"]) for m in q_media if m.get("type") == "photo"]
 
                         sent_unified = False
-                        if PUBLIC_BASE_URL and not main_media and q_media and len(q_photos_only) == len(q_media) and len(q_photos_only) <= 4:
+                        if PUBLIC_BASE_URL and not main_media and q_media:
                             q_name_s = quote_info.get("author_name", "X User")
                             q_hand_s = quote_info.get("author_handle", "")
                             q_site = f"👤 {q_name_s} (@{q_hand_s})" if q_hand_s else f"👤 {q_name_s}"
                             msg_parts = [top_header]
                             if top_body:
                                 msg_parts.append(top_body)
-                            sent_unified = await _send_og_card_message(
-                                "\n\n".join(msg_parts),
-                                q_site,
-                                quote_info.get("text", ""),
-                                q_photos_only,
-                                quote_info.get("url") or tweet_url,
-                                kb=tw_kb,
-                            )
+                            if len(q_photos_only) == len(q_media) and len(q_photos_only) <= 4:
+                                sent_unified = await _send_og_card_message(
+                                    "\n\n".join(msg_parts),
+                                    q_site,
+                                    quote_info.get("text", ""),
+                                    q_photos_only,
+                                    quote_info.get("url") or tweet_url,
+                                    kb=tw_kb,
+                                )
+                            elif len(q_media) == 1 and q_media[0].get("type") in ("video", "gif"):
+                                sent_unified = await _send_og_video_card_message(
+                                    "\n\n".join(msg_parts),
+                                    q_site,
+                                    quote_info.get("text", ""),
+                                    q_media[0],
+                                    quote_info.get("url") or tweet_url,
+                                    kb=tw_kb,
+                                )
 
                         if not sent_unified:
                             if q_media:
@@ -4670,6 +4825,20 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
+        if path.startswith("/vid/") and path.endswith(".mp4"):
+            cid = path[5:-4]
+            vid_p = PREVIEW_CARDS_DIR / f"{cid}.mp4"
+            if cid.isalnum() and vid_p.exists():
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(vid_p.stat().st_size))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8" if path.startswith("/card/") else "text/plain; charset=utf-8")
         self.end_headers()
@@ -4677,7 +4846,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path.rstrip("/") or "/"
 
-        # 1. Serve OpenGraph HTML preview card
+        # 1. Serve OpenGraph HTML preview card (supports both Photo/Collage and Video/GIF cards)
         if path.startswith("/card/"):
             cid = path[6:].strip("/")
             meta = preview_cards_store.get(cid)
@@ -4688,36 +4857,69 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b"Card expired or not found")
                 return
 
+            kind = meta.get("kind", "photo")
             site_esc = html.escape(meta.get("site_name", "X (Twitter)"), quote=True)
             title_esc = html.escape(meta.get("title", ""), quote=True)
             desc_esc = html.escape(meta.get("description", ""), quote=True)
             src_esc = html.escape(meta.get("source_url", "https://x.com"), quote=True)
-            img_url = f"{PUBLIC_BASE_URL}/img/{cid}.jpg" if PUBLIC_BASE_URL else f"/img/{cid}.jpg"
+            has_img = bool(meta.get("image_path") and Path(meta["image_path"]).exists())
+            img_url = (f"{PUBLIC_BASE_URL}/img/{cid}.jpg" if PUBLIC_BASE_URL else f"/img/{cid}.jpg") if has_img else ""
             w = int(meta.get("width") or 0)
             h = int(meta.get("height") or 0)
-            dim_tags = ""
-            if w > 0 and h > 0:
-                dim_tags = (
-                    f'<meta property="og:image:width" content="{w}">\n'
-                    f'<meta property="og:image:height" content="{h}">\n'
-                )
 
-            page_html = (
-                "<!doctype html><html><head><meta charset=\"utf-8\">"
-                f"<title>{title_esc or site_esc}</title>"
-                f'<meta property="og:type" content="article">'
-                f'<meta property="og:site_name" content="{site_esc}">'
-                f'<meta property="og:title" content="{title_esc}">'
-                + (f'<meta property="og:description" content="{desc_esc}">' if desc_esc else "")
-                + f'<meta property="og:image" content="{html.escape(img_url, quote=True)}">'
-                + dim_tags
-                + '<meta name="twitter:card" content="summary_large_image">'
-                + f'<meta name="twitter:title" content="{title_esc}">'
-                + (f'<meta name="twitter:description" content="{desc_esc}">' if desc_esc else "")
-                + f'<meta name="twitter:image" content="{html.escape(img_url, quote=True)}">'
-                + f'<meta http-equiv="refresh" content="0;url={src_esc}">'
-                + f'</head><body><a href="{src_esc}">Open on X</a></body></html>'
-            ).encode("utf-8")
+            if kind == "video" and meta.get("video_url"):
+                vid_url_esc = html.escape(meta["video_url"], quote=True)
+                img_tag = f'<meta property="og:image" content="{html.escape(img_url, quote=True)}">' if img_url else ""
+                tw_img_tag = f'<meta name="twitter:image" content="{html.escape(img_url, quote=True)}">' if img_url else ""
+                v_dims = (
+                    f'<meta property="og:video:width" content="{w}">'
+                    f'<meta property="og:video:height" content="{h}">'
+                    if (w > 0 and h > 0) else ""
+                )
+                page_html = (
+                    "<!doctype html><html><head><meta charset=\"utf-8\">"
+                    f"<title>{title_esc or site_esc}</title>"
+                    '<meta property="og:type" content="video.other">'
+                    f'<meta property="og:site_name" content="{site_esc}">'
+                    f'<meta property="og:title" content="{title_esc}">'
+                    + (f'<meta property="og:description" content="{desc_esc}">' if desc_esc else "")
+                    + img_tag
+                    + f'<meta property="og:video" content="{vid_url_esc}">'
+                    + f'<meta property="og:video:secure_url" content="{vid_url_esc}">'
+                    + '<meta property="og:video:type" content="video/mp4">'
+                    + v_dims
+                    + '<meta name="twitter:card" content="player">'
+                    + f'<meta name="twitter:title" content="{title_esc}">'
+                    + (f'<meta name="twitter:description" content="{desc_esc}">' if desc_esc else "")
+                    + tw_img_tag
+                    + f'<meta name="twitter:player:stream" content="{vid_url_esc}">'
+                    + '<meta name="twitter:player:stream:content_type" content="video/mp4">'
+                    + f'<meta http-equiv="refresh" content="0;url={src_esc}">'
+                    + f'</head><body><a href="{src_esc}">Open on X</a></body></html>'
+                ).encode("utf-8")
+            else:
+                dim_tags = ""
+                if w > 0 and h > 0:
+                    dim_tags = (
+                        f'<meta property="og:image:width" content="{w}">\n'
+                        f'<meta property="og:image:height" content="{h}">\n'
+                    )
+                page_html = (
+                    "<!doctype html><html><head><meta charset=\"utf-8\">"
+                    f"<title>{title_esc or site_esc}</title>"
+                    f'<meta property="og:type" content="article">'
+                    f'<meta property="og:site_name" content="{site_esc}">'
+                    f'<meta property="og:title" content="{title_esc}">'
+                    + (f'<meta property="og:description" content="{desc_esc}">' if desc_esc else "")
+                    + f'<meta property="og:image" content="{html.escape(img_url, quote=True)}">'
+                    + dim_tags
+                    + '<meta name="twitter:card" content="summary_large_image">'
+                    + f'<meta name="twitter:title" content="{title_esc}">'
+                    + (f'<meta name="twitter:description" content="{desc_esc}">' if desc_esc else "")
+                    + f'<meta name="twitter:image" content="{html.escape(img_url, quote=True)}">'
+                    + f'<meta http-equiv="refresh" content="0;url={src_esc}">'
+                    + f'</head><body><a href="{src_esc}">Open on X</a></body></html>'
+                ).encode("utf-8")
 
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -4742,6 +4944,62 @@ class HealthHandler(BaseHTTPRequestHandler):
                 return
             self.send_response(404)
             self.end_headers()
+            return
+
+        # 2.5. Serve local fallback MP4 video with full HTTP Range (206 Partial Content) streaming
+        if path.startswith("/vid/") and path.endswith(".mp4"):
+            cid = path[5:-4]
+            vid_p = PREVIEW_CARDS_DIR / f"{cid}.mp4"
+            if not (cid.isalnum() and vid_p.exists()):
+                self.send_response(404)
+                self.end_headers()
+                return
+            file_size = vid_p.stat().st_size
+            range_hdr = self.headers.get("Range")
+            start, end = 0, file_size - 1
+            status_code = 200
+            if range_hdr and range_hdr.startswith("bytes="):
+                try:
+                    r_spec = range_hdr[6:].split(",")[0].strip()
+                    s_part, e_part = r_spec.split("-", 1)
+                    if s_part:
+                        start = int(s_part)
+                        end = int(e_part) if e_part else file_size - 1
+                    else:
+                        suffix = int(e_part)
+                        start = max(0, file_size - suffix)
+                        end = file_size - 1
+                    end = min(end, file_size - 1)
+                    if start > end or start < 0:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.end_headers()
+                        return
+                    status_code = 206
+                except Exception:
+                    start, end, status_code = 0, file_size - 1, 200
+
+            length = (end - start) + 1
+            self.send_response(status_code)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status_code == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            try:
+                with open(vid_p, "rb") as vf:
+                    vf.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = vf.read(min(262144, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
 
         # 3. Default health check
