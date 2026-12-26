@@ -2148,113 +2148,54 @@ async def execute_download(
                             logger.warning("OpenGraph video card send failed (%s); falling back to native video.", og_e)
                             return False
 
-                    # Layout 1: Reply-Tweet (Parent on Top -> Arrow -> Reply as Quote + Media)
+                    # Layout 1: Reply-Tweet (Single native media message with caption_above=True so Media Viewer opens on tap)
                     if parent_info:
                         p_header = _tw_author_line(parent_info["author_name"], parent_info["author_handle"], "user")
-                        p_body = html.escape(parent_info["text"][:450]) if parent_info.get("text") else ""
+                        p_body = html.escape(parent_info["text"][:320]) if parent_info.get("text") else ""
                         p_media = parent_info.get("media") or []
                         arrow_sep = f"   {ui_icon('arrow')}"
-                        reply_quote = _tw_quote_block(tweet_text, author_name, author_handle)
-                        main_photos_only = [Path(m["file"]) for m in main_media if m.get("type") == "photo"]
+                        reply_quote = _tw_quote_block(tweet_text, author_name, author_handle, max_len=360)
 
-                        sent_unified = False
-                        if PUBLIC_BASE_URL and not p_media and main_media:
-                            r_site = f"👤 {author_name} (@{author_handle})" if author_handle else f"👤 {author_name}"
-                            msg_parts = [p_header]
+                        if p_media and main_media:
+                            top_cap = f"{p_header}\n\n{p_body}" if p_body else p_header
+                            await _send_tw_unit(top_cap, p_media, caption_above=True)
+                            bot_cap = f"{arrow_sep}\n{reply_quote}\n\n{bot_sig}"
+                            await _send_tw_unit(bot_cap, main_media, caption_above=True, kb=tw_kb)
+                        else:
+                            active_media = main_media or p_media
+                            parts_txt = [p_header]
                             if p_body:
-                                msg_parts.append(p_body)
-                            msg_parts.append(arrow_sep)
-                            if len(main_photos_only) == len(main_media) and len(main_photos_only) <= 4:
-                                sent_unified = await _send_og_card_message(
-                                    "\n\n".join(msg_parts), r_site, tweet_text, main_photos_only, tweet_url, kb=tw_kb
-                                )
-                            elif len(main_media) == 1 and main_media[0].get("type") in ("video", "gif"):
-                                sent_unified = await _send_og_video_card_message(
-                                    "\n\n".join(msg_parts), r_site, tweet_text, main_media[0], tweet_url, kb=tw_kb
-                                )
+                                parts_txt.append(p_body)
+                            parts_txt.append(arrow_sep)
+                            parts_txt.append(reply_quote)
+                            parts_txt.append(bot_sig)
+                            await _send_tw_unit("\n\n".join(parts_txt), active_media, caption_above=True, kb=tw_kb)
 
-                        if not sent_unified:
-                            if main_media:
-                                top_cap = f"{p_header}\n\n{p_body}" if p_body else p_header
-                                await _send_tw_unit(top_cap, p_media, caption_above=True)
-                                bot_cap = f"{arrow_sep}\n{reply_quote}\n\n{bot_sig}"
-                                await _send_tw_unit(bot_cap, main_media, caption_above=False, kb=tw_kb)
-                            elif p_media:
-                                parts_txt = [p_header]
-                                if p_body:
-                                    parts_txt.append(p_body)
-                                parts_txt.append(arrow_sep)
-                                parts_txt.append(reply_quote)
-                                parts_txt.append(bot_sig)
-                                await _send_tw_unit("\n\n".join(parts_txt), p_media, caption_above=False, kb=tw_kb)
-                            else:
-                                parts_txt = [p_header]
-                                if p_body:
-                                    parts_txt.append(p_body)
-                                parts_txt.append(arrow_sep)
-                                parts_txt.append(reply_quote)
-                                parts_txt.append(bot_sig)
-                                await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
-
-                    # Layout 2: Quote-Tweet (Quoting tweet on Top, Quoted media + Quote card cleanly below!)
+                    # Layout 2: Quote-Tweet (Single native media message with caption_above=True so Media Viewer opens on tap)
                     elif quote_info:
                         q_media = quote_info.get("media") or []
                         top_header = _tw_author_line(author_name, author_handle, "user")
-                        top_body = html.escape(tweet_text[:450]) if tweet_text else ""
+                        top_body = html.escape(tweet_text[:320]) if tweet_text else ""
                         quoted_block = _tw_quote_block(
                             quote_info.get("text", ""),
                             quote_info.get("author_name", "X User"),
                             quote_info.get("author_handle", ""),
+                            max_len=360,
                         )
-                        q_photos_only = [Path(m["file"]) for m in q_media if m.get("type") == "photo"]
 
-                        sent_unified = False
-                        if PUBLIC_BASE_URL and not main_media and q_media:
-                            q_name_s = quote_info.get("author_name", "X User")
-                            q_hand_s = quote_info.get("author_handle", "")
-                            q_site = f"👤 {q_name_s} (@{q_hand_s})" if q_hand_s else f"👤 {q_name_s}"
-                            msg_parts = [top_header]
+                        if main_media and q_media:
+                            cap_top = f"{top_header}\n\n{top_body}" if top_body else top_header
+                            await _send_tw_unit(cap_top, main_media, caption_above=True)
+                            cap_bot = f"{quoted_block}\n\n{bot_sig}"
+                            await _send_tw_unit(cap_bot, q_media, caption_above=True, kb=tw_kb)
+                        else:
+                            active_media = q_media or main_media
+                            parts_txt = [top_header]
                             if top_body:
-                                msg_parts.append(top_body)
-                            if len(q_photos_only) == len(q_media) and len(q_photos_only) <= 4:
-                                sent_unified = await _send_og_card_message(
-                                    "\n\n".join(msg_parts),
-                                    q_site,
-                                    quote_info.get("text", ""),
-                                    q_photos_only,
-                                    quote_info.get("url") or tweet_url,
-                                    kb=tw_kb,
-                                )
-                            elif len(q_media) == 1 and q_media[0].get("type") in ("video", "gif"):
-                                sent_unified = await _send_og_video_card_message(
-                                    "\n\n".join(msg_parts),
-                                    q_site,
-                                    quote_info.get("text", ""),
-                                    q_media[0],
-                                    quote_info.get("url") or tweet_url,
-                                    kb=tw_kb,
-                                )
-
-                        if not sent_unified:
-                            if q_media:
-                                cap_top = f"{top_header}\n\n{top_body}" if top_body else top_header
-                                await _send_tw_unit(cap_top, main_media, caption_above=True)
-                                cap_bot = f"{quoted_block}\n\n{bot_sig}"
-                                await _send_tw_unit(cap_bot, q_media, caption_above=False, kb=tw_kb)
-                            elif main_media:
-                                parts_txt = [top_header]
-                                if top_body:
-                                    parts_txt.append(top_body)
-                                parts_txt.append(quoted_block)
-                                parts_txt.append(bot_sig)
-                                await _send_tw_unit("\n\n".join(parts_txt), main_media, caption_above=False, kb=tw_kb)
-                            else:
-                                parts_txt = [top_header]
-                                if top_body:
-                                    parts_txt.append(top_body)
-                                parts_txt.append(quoted_block)
-                                parts_txt.append(bot_sig)
-                                await _send_tw_unit("\n\n".join(parts_txt), [], caption_above=False, kb=tw_kb)
+                                parts_txt.append(top_body)
+                            parts_txt.append(quoted_block)
+                            parts_txt.append(bot_sig)
+                            await _send_tw_unit("\n\n".join(parts_txt), active_media, caption_above=True, kb=tw_kb)
 
                     # Layout 3: Standard Tweet (Video / GIF / Photo / Album / Text-only — bot_sig always at the bottom!)
                     else:
