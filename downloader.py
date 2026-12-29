@@ -10,6 +10,8 @@ import shutil
 import tempfile
 import logging
 import subprocess
+import socket
+import threading
 import http.cookiejar
 import math
 import uuid
@@ -1212,6 +1214,14 @@ class MediaDownloader:
         else:
             self.download_dir = download_dir
         self.download_dir.mkdir(parents=True, exist_ok=True)
+        self._getcomics_cf_lock = threading.Lock()
+        self._getcomics_cf_state: Dict[str, Any] = {
+            "cookies": {},
+            "user_agent": "",
+            "proxy": "",
+            "expires_at": 0.0,
+            "solved_at": 0.0,
+        }
 
     @staticmethod
     def _is_mtproto_configured() -> bool:
@@ -2039,21 +2049,532 @@ class MediaDownloader:
 
         return None
 
-    def _http_get_getcomics(self, url: str, headers: Dict[str, str], timeout: int = 25, stream: bool = False):
-        """HTTP GET with curl_cffi Chrome impersonation (Cloudflare-friendly) and requests fallback."""
+    @staticmethod
+    def _is_cloudflare_challenge(
+        status_code: int,
+        text: str = "",
+        headers: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Detect Cloudflare Managed Challenge / Turnstile / 403 JS challenge responses."""
+        hdrs = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
+        if hdrs.get("cf-mitigated") == "challenge":
+            return True
+        low_text = (text or "")[:12000].lower()
+        cf_markers = (
+            "just a moment...",
+            "just a moment",
+            "attention required! | cloudflare",
+            "cf-browser-verification",
+            "cdn-cgi/challenge-platform",
+            "challenge-platform",
+            "window._cf_chl_opt",
+            "_cf_chl_opt",
+            "challenges.cloudflare.com/turnstile",
+            "enable javascript and cookies to continue",
+            "checking your browser before accessing",
+        )
+        if any(m in low_text for m in cf_markers):
+            return True
+        if status_code in (403, 429, 503) and "cloudflare" in hdrs.get("server", ""):
+            return True
+        return False
+
+    @staticmethod
+    def _get_getcomics_proxy() -> str:
+        """Return explicit proxy URL for GetComics if configured via GETCOMICS_PROXY."""
+        return os.getenv("GETCOMICS_PROXY", "").strip()
+
+    @staticmethod
+    def _get_warp_socks_proxy() -> str:
+        """Return local wireproxy WARP SOCKS5 URL if WARP_PRIVATE_KEY is set and port 40000 is listening."""
+        if not os.getenv("WARP_PRIVATE_KEY", "").strip():
+            return ""
+        try:
+            with socket.create_connection(("127.0.0.1", 40000), timeout=0.35):
+                return "socks5h://127.0.0.1:40000"
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _parse_playwright_proxy(proxy_url: str) -> Optional[Dict[str, str]]:
+        """Convert a proxy URL (http/https/socks5/socks5h) into a Playwright proxy config dict."""
+        if not proxy_url:
+            return None
+        try:
+            p = urlparse(proxy_url)
+            scheme = (p.scheme or "http").lower()
+            if scheme == "socks5h":
+                scheme = "socks5"
+            if not p.hostname:
+                return None
+            server = f"{scheme}://{p.hostname}"
+            if p.port:
+                server += f":{p.port}"
+            cfg: Dict[str, str] = {"server": server}
+            if p.username:
+                cfg["username"] = unquote(p.username)
+            if p.password:
+                cfg["password"] = unquote(p.password)
+            return cfg
+        except Exception:
+            return None
+
+    def _get_cached_getcomics_cf(self) -> Tuple[Dict[str, str], str, str]:
+        """Return (cookies, user_agent, proxy) if cached Cloudflare clearance is still valid."""
+        st = getattr(self, "_getcomics_cf_state", None) or {}
+        if st.get("cookies") and time.time() < float(st.get("expires_at") or 0.0):
+            return dict(st["cookies"]), str(st.get("user_agent") or ""), str(st.get("proxy") or "")
+        return {}, "", ""
+
+    def _save_getcomics_cf(self, cookies: Dict[str, str], user_agent: str, proxy: str = "", ttl_sec: int = 1500) -> None:
+        """Cache Cloudflare clearance cookies paired with the exact User-Agent and proxy that solved them."""
+        if not hasattr(self, "_getcomics_cf_state"):
+            self._getcomics_cf_state = {}
+        now = time.time()
+        self._getcomics_cf_state = {
+            "cookies": dict(cookies or {}),
+            "user_agent": str(user_agent or ""),
+            "proxy": str(proxy or ""),
+            "expires_at": now + max(60, int(ttl_sec)),
+            "solved_at": now,
+        }
+
+    def _http_get_getcomics(
+        self,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: int = 25,
+        stream: bool = False,
+        allow_redirects: bool = True,
+        proxy_url: Optional[str] = None,
+    ):
+        """
+        HTTP GET for GetComics with:
+        - Clean curl_cffi TLS/header alignment (no mismatched manual User-Agent)
+        - Cached Cloudflare cf_clearance cookie + matching Firefox/Chrome TLS impersonation
+        - Optional proxy support and safe fallback to requests.
+        """
+        req_headers = dict(headers or {})
+        use_getcomics_cf = is_getcomics_url(url)
+        cf_cookies, cf_ua, cf_proxy = self._get_cached_getcomics_cf() if use_getcomics_cf else ({}, "", "")
+
+        effective_proxy = proxy_url if proxy_url is not None else (cf_proxy or self._get_getcomics_proxy())
+        proxies = {"http": effective_proxy, "https": effective_proxy} if effective_proxy else None
+
+        use_cookies: Optional[Dict[str, str]] = None
+        if cf_cookies and (proxy_url is None or proxy_url == cf_proxy):
+            use_cookies = cf_cookies
+
         if cffi_requests is not None:
+            cffi_headers = dict(req_headers)
+            if use_cookies and cf_ua:
+                for k in list(cffi_headers.keys()):
+                    if k.lower() == "user-agent":
+                        cffi_headers.pop(k, None)
+                cffi_headers["User-Agent"] = cf_ua
+                imp_candidates = ("firefox", "firefox133", "chrome") if "firefox" in cf_ua.lower() else ("chrome", "chrome124")
+            else:
+                for k in list(cffi_headers.keys()):
+                    if k.lower() == "user-agent":
+                        cffi_headers.pop(k, None)
+                imp_candidates = ("chrome", "chrome124")
+
+            last_cffi_err = None
+            for imp in imp_candidates:
+                try:
+                    kwargs: Dict[str, Any] = {
+                        "headers": cffi_headers,
+                        "timeout": timeout,
+                        "allow_redirects": allow_redirects,
+                        "stream": stream,
+                        "impersonate": imp,
+                    }
+                    if use_cookies:
+                        kwargs["cookies"] = use_cookies
+                    if proxies:
+                        kwargs["proxies"] = proxies
+                    return cffi_requests.get(url, **kwargs)
+                except Exception as ce:
+                    last_cffi_err = ce
+                    continue
+            logger.debug("curl_cffi GetComics GET failed (%s), falling back to requests", last_cffi_err)
+
+        std_headers = dict(req_headers)
+        if use_cookies and cf_ua:
+            std_headers["User-Agent"] = cf_ua
+        elif not any(k.lower() == "user-agent" for k in std_headers):
+            std_headers["User-Agent"] = (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+            )
+        req_kwargs: Dict[str, Any] = {
+            "headers": std_headers,
+            "timeout": timeout,
+            "allow_redirects": allow_redirects,
+            "stream": stream,
+        }
+        if use_cookies:
+            req_kwargs["cookies"] = use_cookies
+        if proxies:
+            req_kwargs["proxies"] = proxies
+        return requests.get(url, **req_kwargs)
+
+    def _fetch_getcomics_via_wp_json(self, url: str, proxy_url: Optional[str] = None) -> Optional[Tuple[str, str]]:
+        """Fast fallback: fetch GetComics post content via WordPress REST API (wp-json) when HTML is challenged."""
+        try:
+            parsed = urlparse(url)
+            parts = [p for p in (parsed.path or "").strip("/").split("/") if p]
+            if not parts:
+                return None
+            slug = parts[-1]
+            if slug.lower() in ("dlds", "cat", "tag", "page", "go.php-urls") or len(slug) < 3:
+                return None
+            api_url = f"https://getcomics.org/wp-json/wp/v2/posts?slug={quote(slug)}&_embed=1"
+            r = self._http_get_getcomics(
+                api_url,
+                headers={"Accept": "application/json, */*;q=0.8"},
+                timeout=18,
+                stream=False,
+                proxy_url=proxy_url,
+            )
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            if not isinstance(data, list) or not data:
+                return None
+            post = data[0] if isinstance(data[0], dict) else None
+            if not post:
+                return None
+            title_html = (post.get("title") or {}).get("rendered") or ""
+            body_html = (post.get("content") or {}).get("rendered") or ""
+            if not body_html:
+                return None
+            cover_u = ""
             try:
-                return cffi_requests.get(
-                    url,
-                    headers=headers,
-                    timeout=timeout,
-                    allow_redirects=True,
-                    stream=stream,
-                    impersonate="chrome124",
-                )
-            except Exception as ce:
-                logger.debug("curl_cffi GetComics GET failed (%s), falling back to requests", ce)
-        return requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=stream)
+                yoast_imgs = ((post.get("yoast_head_json") or {}).get("og_image") or [])
+                if yoast_imgs and isinstance(yoast_imgs[0], dict):
+                    cover_u = str(yoast_imgs[0].get("url") or "")
+            except Exception:
+                pass
+            if not cover_u:
+                try:
+                    fm = ((post.get("_embedded") or {}).get("wp:featuredmedia") or [])
+                    if fm and isinstance(fm[0], dict):
+                        cover_u = str(fm[0].get("source_url") or "")
+                except Exception:
+                    pass
+            canonical = str(post.get("link") or url)
+            meta_img = f'<meta property="og:image" content="{html.escape(cover_u, quote=True)}">' if cover_u else ""
+            synthetic_html = (
+                f"<html><head>{meta_img}</head><body>"
+                f"<h1>{title_html}</h1>"
+                f'<section class="post-contents">{body_html}</section>'
+                f"</body></html>"
+            )
+            return synthetic_html, canonical
+        except Exception as e:
+            logger.debug("GetComics wp-json fallback failed for %s: %s", url, e)
+            return None
+
+    def _solve_getcomics_via_flaresolverr(self, url: str, endpoint: str) -> Optional[Dict[str, Any]]:
+        """Optional external FlareSolverr / Byparr solver if FLARESOLVERR_URL is configured."""
+        if not requests or not endpoint:
+            return None
+        try:
+            r = requests.post(
+                endpoint,
+                json={"cmd": "request.get", "url": url, "maxTimeout": 60000},
+                timeout=70,
+            )
+            if r.status_code != 200:
+                return None
+            payload = r.json()
+            sol = payload.get("solution") or {}
+            html_body = sol.get("response") or ""
+            ua = sol.get("userAgent") or ""
+            final_url = sol.get("url") or url
+            cookies = {
+                c["name"]: c["value"]
+                for c in (sol.get("cookies") or [])
+                if isinstance(c, dict) and c.get("name")
+            }
+            if cookies:
+                self._save_getcomics_cf(cookies, ua, proxy=self._get_getcomics_proxy())
+            return {
+                "html": html_body,
+                "url": final_url,
+                "resolved_download_url": None,
+                "cookies": cookies,
+                "user_agent": ua,
+            }
+        except Exception as e:
+            logger.warning("FlareSolverr/Byparr solve failed for %s: %s", url, e)
+            return None
+
+    def _run_camoufox_sync(
+        self,
+        url: str,
+        referer: Optional[str] = None,
+        resolve_download: bool = False,
+        proxy_url: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Run anti-detect Camoufox browser synchronously to pass Cloudflare Managed Challenge / Turnstile."""
+        try:
+            from camoufox.sync_api import Camoufox
+        except ImportError:
+            logger.warning("camoufox is not installed; cannot solve Cloudflare JS challenge automatically.")
+            return None
+
+        eff_proxy = proxy_url if proxy_url is not None else self._get_getcomics_proxy()
+        pw_proxy = self._parse_playwright_proxy(eff_proxy)
+        headless_modes: List[Any] = []
+        if sys.platform.startswith("linux") and shutil.which("Xvfb"):
+            headless_modes.append("virtual")
+        headless_modes.append(True)
+
+        existing_cookies, _, existing_proxy = self._get_cached_getcomics_cf()
+        last_err = None
+
+        for hmode in headless_modes:
+            try:
+                camo_kwargs: Dict[str, Any] = {
+                    "headless": hmode,
+                    "humanize": True,
+                }
+                if pw_proxy:
+                    camo_kwargs["proxy"] = pw_proxy
+
+                with Camoufox(**camo_kwargs) as browser:
+                    context = browser.new_context(
+                        accept_downloads=bool(resolve_download),
+                        ignore_https_errors=True,
+                    )
+                    if existing_cookies and (not existing_proxy or existing_proxy == eff_proxy):
+                        try:
+                            seed_cookies = [
+                                {
+                                    "name": k,
+                                    "value": v,
+                                    "domain": ".getcomics.org",
+                                    "path": "/",
+                                }
+                                for k, v in existing_cookies.items()
+                                if k and v
+                            ]
+                            if seed_cookies:
+                                context.add_cookies(seed_cookies)
+                        except Exception:
+                            pass
+
+                    page = context.new_page()
+                    if referer:
+                        try:
+                            page.set_extra_http_headers({"Referer": referer})
+                        except Exception:
+                            pass
+
+                    captured: Dict[str, Optional[str]] = {"download_url": None}
+                    comic_exts = (".cbr", ".cbz", ".cb7", ".cbt", ".zip", ".rar", ".7z", ".pdf", ".epub")
+
+                    if resolve_download:
+                        def _on_response(resp_obj):
+                            try:
+                                if captured["download_url"]:
+                                    return
+                                st_code = resp_obj.status
+                                r_hdrs = {k.lower(): v for k, v in (resp_obj.headers or {}).items()}
+                                loc = r_hdrs.get("location") or ""
+                                if st_code in (301, 302, 303, 307, 308) and loc:
+                                    abs_loc = urllib.parse.urljoin(resp_obj.url, loc)
+                                    low_loc = abs_loc.lower()
+                                    if (
+                                        not is_getcomics_url(abs_loc)
+                                        or "/dlds/" not in low_loc
+                                        or any(low_loc.split("?")[0].endswith(e) for e in comic_exts)
+                                    ):
+                                        if not any(skip in low_loc for skip in ("cdn-cgi/", "challenges.cloudflare.com")):
+                                            captured["download_url"] = abs_loc
+                                            return
+                                cd_hdr = r_hdrs.get("content-disposition") or ""
+                                ct_hdr = r_hdrs.get("content-type") or ""
+                                if "attachment" in cd_hdr.lower() or (
+                                    ct_hdr
+                                    and not ct_hdr.lower().startswith(("text/", "application/javascript", "application/json", "image/"))
+                                    and any(k in ct_hdr.lower() for k in ("octet-stream", "zip", "rar", "pdf", "comic", "x-cbr", "x-cbz"))
+                                ):
+                                    captured["download_url"] = resp_obj.url
+                            except Exception:
+                                pass
+
+                        def _on_download(dl_obj):
+                            try:
+                                if dl_obj.url and not captured["download_url"]:
+                                    captured["download_url"] = dl_obj.url
+                                dl_obj.cancel()
+                            except Exception:
+                                pass
+
+                        page.on("response", _on_response)
+                        page.on("download", _on_download)
+
+                    try:
+                        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    except Exception as nav_e:
+                        if not (resolve_download and ("download is starting" in str(nav_e).lower() or captured["download_url"])):
+                            logger.debug("Camoufox goto notice for %s: %s", url, nav_e)
+
+                    deadline = time.time() + 28.0
+                    started_at = time.time()
+                    last_click_at = 0.0
+                    html_body = ""
+                    final_url = url
+
+                    while time.time() < deadline:
+                        if resolve_download and captured["download_url"]:
+                            break
+                        try:
+                            cur_title = (page.title() or "").lower()
+                            html_body = page.content() or ""
+                            final_url = page.url or url
+                        except Exception:
+                            time.sleep(0.8)
+                            continue
+
+                        in_challenge = (
+                            "just a moment" in cur_title
+                            or "attention required" in cur_title
+                            or self._is_cloudflare_challenge(200, html_body)
+                        )
+
+                        if not in_challenge:
+                            if resolve_download and is_getcomics_url(final_url) and "/dlds/" in final_url.lower():
+                                time.sleep(1.2)
+                                if captured["download_url"]:
+                                    break
+                            elif len(html_body) > 1200:
+                                time.sleep(1.0)
+                                try:
+                                    html_body = page.content() or html_body
+                                    final_url = page.url or final_url
+                                except Exception:
+                                    pass
+                                break
+
+                        now_t = time.time()
+                        if in_challenge and (now_t - started_at) >= 3.2 and (now_t - last_click_at) >= 4.0:
+                            last_click_at = now_t
+                            for sel in (
+                                'iframe[src*="challenges.cloudflare.com"]',
+                                'iframe[src*="turnstile"]',
+                                ".cf-turnstile",
+                                "#turnstile-wrapper",
+                            ):
+                                try:
+                                    loc_el = page.locator(sel).first
+                                    if loc_el.count() > 0:
+                                        box = loc_el.bounding_box()
+                                        if box and box.get("width", 0) > 20 and box.get("height", 0) > 20:
+                                            page.mouse.click(
+                                                box["x"] + min(30.0, box["width"] * 0.15),
+                                                box["y"] + box["height"] / 2.0,
+                                            )
+                                            break
+                                except Exception:
+                                    continue
+
+                        time.sleep(1.2)
+
+                    try:
+                        ua = page.evaluate("() => navigator.userAgent") or ""
+                    except Exception:
+                        ua = ""
+                    try:
+                        raw_cookies = context.cookies()
+                    except Exception:
+                        raw_cookies = []
+
+                    cookie_dict = {
+                        c["name"]: c["value"]
+                        for c in raw_cookies
+                        if isinstance(c, dict) and c.get("name") and c.get("value") is not None
+                    }
+                    if cookie_dict:
+                        self._save_getcomics_cf(cookie_dict, ua, proxy=eff_proxy)
+
+                    return {
+                        "html": html_body,
+                        "url": final_url,
+                        "resolved_download_url": captured["download_url"],
+                        "cookies": cookie_dict,
+                        "user_agent": ua,
+                    }
+            except Exception as e:
+                last_err = e
+                logger.warning("Camoufox (headless=%s) failed for %s: %s", hmode, url, e)
+                continue
+
+        if last_err:
+            logger.warning("All Camoufox launch modes failed for %s: %s", url, last_err)
+        return None
+
+    def _solve_getcomics_cloudflare(
+        self,
+        url: str,
+        referer: Optional[str] = None,
+        resolve_download: bool = False,
+        proxy_url: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Thread-safe Cloudflare challenge solver for GetComics.
+        Serializes browser launches via lock so RAM never spikes under concurrent requests.
+        """
+        lock = getattr(self, "_getcomics_cf_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._getcomics_cf_lock = lock
+
+        with lock:
+            st = getattr(self, "_getcomics_cf_state", None) or {}
+            if not resolve_download and st.get("cookies") and (time.time() - float(st.get("solved_at") or 0.0)) < 45.0:
+                try:
+                    r_check = self._http_get_getcomics(
+                        url,
+                        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                        timeout=20,
+                        stream=False,
+                        proxy_url=proxy_url,
+                    )
+                    if r_check.status_code == 200 and r_check.text and not self._is_cloudflare_challenge(
+                        r_check.status_code, r_check.text, r_check.headers
+                    ):
+                        return {
+                            "html": r_check.text,
+                            "url": str(getattr(r_check, "url", url) or url),
+                            "resolved_download_url": None,
+                            "cookies": dict(st.get("cookies") or {}),
+                            "user_agent": str(st.get("user_agent") or ""),
+                        }
+                except Exception:
+                    pass
+
+            fs_url = os.getenv("FLARESOLVERR_URL", "").strip()
+            if fs_url and not resolve_download:
+                fs_res = self._solve_getcomics_via_flaresolverr(url, fs_url)
+                if fs_res and fs_res.get("html") and not self._is_cloudflare_challenge(200, fs_res["html"]):
+                    return fs_res
+
+            has_loop = False
+            try:
+                asyncio.get_running_loop()
+                has_loop = True
+            except RuntimeError:
+                has_loop = False
+
+            if has_loop:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(self._run_camoufox_sync, url, referer, resolve_download, proxy_url)
+                    return fut.result(timeout=75)
+            return self._run_camoufox_sync(url, referer=referer, resolve_download=resolve_download, proxy_url=proxy_url)
 
     def _resolve_getcomics_download_url(self, dl_url: str, referer: str, headers: Dict[str, str]) -> Optional[str]:
         """Resolve GetComics /dlds/, Pixeldrain, MediaFire, or direct comic file URLs to a direct file stream URL."""
@@ -2084,7 +2605,34 @@ class MediaDownloader:
                 logger.debug("MediaFire resolution failed for %s: %s", dl_url, mf_e)
             return None
 
-        # 3. GetComics /dlds/ or /go.php-urls/ or direct file servers
+        # 3. GetComics /dlds/ or /go.php-urls/ -> probe redirect first so external hosts bypass CF cleanly
+        if is_getcomics_url(dl_url) and ("/dlds/" in low or "/go.php" in low):
+            try:
+                probe = self._http_get_getcomics(
+                    dl_url,
+                    headers=headers,
+                    timeout=20,
+                    stream=False,
+                    allow_redirects=False,
+                )
+                loc = (probe.headers.get("Location") or probe.headers.get("location") or "").strip()
+                if probe.status_code in (301, 302, 303, 307, 308) and loc:
+                    abs_loc = urllib.parse.urljoin(dl_url, loc)
+                    if abs_loc != dl_url:
+                        sub_resolved = self._resolve_getcomics_download_url(abs_loc, referer, headers)
+                        return sub_resolved or abs_loc
+                if self._is_cloudflare_challenge(probe.status_code, getattr(probe, "text", ""), probe.headers):
+                    solved = self._solve_getcomics_cloudflare(dl_url, referer=referer, resolve_download=True)
+                    if solved:
+                        cap_u = solved.get("resolved_download_url")
+                        if cap_u and cap_u != dl_url:
+                            sub_resolved = self._resolve_getcomics_download_url(cap_u, referer, headers)
+                            return sub_resolved or cap_u
+            except Exception as p_err:
+                logger.debug("GetComics /dlds/ probe failed for %s: %s", dl_url, p_err)
+            return dl_url
+
+        # 4. Direct comic files or known GetComics file servers
         if (
             is_getcomics_url(dl_url)
             or any(low.split("?")[0].endswith(ext) for ext in (".cbr", ".cbz", ".cb7", ".cbt", ".zip", ".rar", ".pdf", ".epub"))
@@ -2105,10 +2653,6 @@ class MediaDownloader:
     ) -> Optional[Dict[str, Any]]:
         """Try streaming a comic file from prioritized candidate URLs with live progress and cover thumbnail."""
         base_headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-            ),
             "Accept": "*/*",
             "Referer": referer or "https://getcomics.org/",
         }
@@ -2121,7 +2665,24 @@ class MediaDownloader:
                 continue
             try:
                 resp = self._http_get_getcomics(resolved, headers=base_headers, timeout=60, stream=True)
+
+                if resp.status_code in (403, 503) and is_getcomics_url(resolved):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    solved = self._solve_getcomics_cloudflare(resolved, referer=referer, resolve_download=True)
+                    retry_target = (solved or {}).get("resolved_download_url") or resolved
+                    if retry_target != resolved:
+                        retry_target = self._resolve_getcomics_download_url(retry_target, referer, base_headers) or retry_target
+                    resp = self._http_get_getcomics(retry_target, headers=base_headers, timeout=60, stream=True)
+                    resolved = retry_target
+
                 if resp.status_code not in (200, 206):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
                     continue
 
                 ct = (resp.headers.get("Content-Type") or "").lower()
@@ -2144,7 +2705,6 @@ class MediaDownloader:
                         pass
                     continue
 
-                # Determine clean filename preserving comic extension (.cbr/.cbz/.zip/.rar/.pdf)
                 fname = ""
                 cd = resp.headers.get("Content-Disposition") or ""
                 m_cd_star = re.search(r"filename\*=UTF-8''([^;\r\n]+)", cd, re.IGNORECASE)
@@ -2160,7 +2720,6 @@ class MediaDownloader:
                     if "." in path_name and len(path_name) > 4:
                         fname = path_name
 
-                # Sanitize filename
                 fname = re.sub(r'[\\/:*?"<>|]+', "_", fname).strip(" .")
                 ext = Path(fname).suffix.lower() if fname else ""
                 valid_comic_exts = {".cbr", ".cbz", ".cb7", ".cbt", ".zip", ".rar", ".7z", ".pdf", ".epub"}
@@ -2224,7 +2783,6 @@ class MediaDownloader:
                     continue
 
                 if fpath.exists() and fpath.stat().st_size > 2048:
-                    # Download comic cover art thumbnail for Telegram document preview
                     thumb_path = None
                     if cover_url and cover_url.startswith("http"):
                         try:
@@ -2234,7 +2792,6 @@ class MediaDownloader:
                                 raw_cov.write_bytes(rc.content)
                                 clean_cov = sanitize_image_file(raw_cov)
                                 if clean_cov and clean_cov.exists():
-                                    # Telegram document thumbnail must be <= 320x320 JPEG < 200 KB
                                     if Image:
                                         with Image.open(clean_cov) as im:
                                             if im.mode != "RGB":
@@ -2279,23 +2836,19 @@ class MediaDownloader:
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """
-        Full GetComics.org / GetComics.info extractor:
-        - Direct /dlds/ or comic file links -> streams directly as Telegram document with comic extension (.cbr/.cbz/.zip/.pdf)
-        - Single-comic post pages -> automatically downloads from Main Server / Mirror / Pixeldrain / MediaFire with cover thumbnail
-        - Multi-volume / multi-part pages -> returns interactive picker with cover art so user picks any volume/part
-        - Fallback -> returns cover + direct clickable links if all servers are external-only (e.g. Mega only)
+        Full GetComics.org / GetComics.info extractor with 4-tier Cloudflare bypass:
+        1. Clean curl_cffi (TLS/UA aligned + cached cf_clearance)
+        2. Local WARP SOCKS5 (wireproxy) when active
+        3. WordPress REST API (wp-json) fallback
+        4. Built-in Camoufox anti-detect browser solver (or external FLARESOLVERR_URL)
         """
-        if not requests:
-            raise DownloaderError("requests library is required for GetComics.")
+        if not requests and cffi_requests is None:
+            raise DownloaderError("requests یا curl_cffi برای GetComics لازم است.")
 
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
 
         headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-            ),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         }
@@ -2316,16 +2869,66 @@ class MediaDownloader:
                 return res
             raise DownloaderError("دانلود مستقیم این لینک GetComics ناموفق بود. ممکن است لینک منقضی یا محافظت‌شده باشد.")
 
-        # Case 2: GetComics post page -> parse title, cover, and download buttons
-        resp = self._http_get_getcomics(url, headers=headers, timeout=25, stream=False)
-        if resp.status_code != 200 or not resp.text:
-            raise DownloaderError(f"دسترسی به صفحه GetComics ممکن نشد (کد {resp.status_code}).")
+        # Case 2: GetComics post page -> 4-tier Cloudflare-resilient fetch
+        page_html = ""
+        page_url = url
+        last_status = 0
+
+        # Tier 1: Direct curl_cffi (or cached cf_clearance)
+        try:
+            resp = self._http_get_getcomics(url, headers=headers, timeout=25, stream=False)
+            last_status = int(getattr(resp, "status_code", 0) or 0)
+            resp_text = getattr(resp, "text", "") or ""
+            resp_hdrs = getattr(resp, "headers", {}) or {}
+            if last_status == 200 and resp_text and not self._is_cloudflare_challenge(last_status, resp_text, resp_hdrs):
+                page_html = resp_text
+                page_url = str(getattr(resp, "url", url) or url)
+        except Exception as e1:
+            logger.debug("GetComics direct fetch error for %s: %s", url, e1)
+
+        # Tier 2: Local WARP SOCKS5 (wireproxy) if active and no custom GETCOMICS_PROXY is set
+        if not page_html and not self._get_getcomics_proxy():
+            warp_p = self._get_warp_socks_proxy()
+            if warp_p:
+                try:
+                    rw = self._http_get_getcomics(url, headers=headers, timeout=20, stream=False, proxy_url=warp_p)
+                    w_st = int(getattr(rw, "status_code", 0) or 0)
+                    w_txt = getattr(rw, "text", "") or ""
+                    w_hdrs = getattr(rw, "headers", {}) or {}
+                    if w_st == 200 and w_txt and not self._is_cloudflare_challenge(w_st, w_txt, w_hdrs):
+                        page_html = w_txt
+                        page_url = str(getattr(rw, "url", url) or url)
+                        w_cookies = dict(getattr(rw, "cookies", {}) or {})
+                        if w_cookies:
+                            self._save_getcomics_cf(w_cookies, "", proxy=warp_p, ttl_sec=900)
+                except Exception as ew:
+                    logger.debug("GetComics WARP fetch error for %s: %s", url, ew)
+
+        # Tier 3: WordPress REST API (wp-json) fast bypass
+        if not page_html:
+            wp_res = self._fetch_getcomics_via_wp_json(url)
+            if wp_res:
+                page_html, page_url = wp_res
+                logger.info("GetComics page fetched via wp-json fallback: %s", url)
+
+        # Tier 4: Full Cloudflare Managed Challenge solver (FLARESOLVERR_URL or built-in Camoufox)
+        if not page_html:
+            logger.info("GetComics hit Cloudflare challenge (HTTP %s); solving via anti-detect browser...", last_status)
+            solved = self._solve_getcomics_cloudflare(url, referer="https://getcomics.org/", resolve_download=False)
+            if solved and solved.get("html") and not self._is_cloudflare_challenge(200, solved["html"]):
+                page_html = solved["html"]
+                page_url = solved.get("url") or url
+
+        if not page_html:
+            raise DownloaderError(
+                f"دسترسی به صفحه GetComics ممکن نشد (کد {last_status or 403} - محافظت Cloudflare). "
+                "اگر تازه آپدیت کرده‌اید، داکر را دوباره بیلد کنید تا Camoufox نصب شود."
+            )
 
         if not BeautifulSoup:
             raise DownloaderError("BeautifulSoup برای خواندن صفحه GetComics نصب نیست.")
 
-        soup = BeautifulSoup(resp.text, "html.parser")
-        page_url = str(getattr(resp, "url", url) or url)
+        soup = BeautifulSoup(page_html, "html.parser")
 
         # Title
         title_el = soup.find("h1") or soup.find("meta", property="og:title") or soup.find("title")
@@ -2371,7 +2974,6 @@ class MediaDownloader:
             if not is_generic and len(btn_txt) >= 3:
                 return btn_txt[:60]
 
-            # Walk up to button wrapper and inspect previous sibling text
             node = a_tag
             for _ in range(3):
                 parent = node.parent
@@ -2393,7 +2995,6 @@ class MediaDownloader:
                 steps += 1
             return btn_txt[:60] or "Download Now"
 
-        # Collect candidate download links in document order
         primary_items: List[Dict[str, Any]] = []
         fallback_hosts: List[str] = []
         external_links: List[Dict[str, str]] = []
@@ -2409,7 +3010,6 @@ class MediaDownloader:
             low_t = txt.lower()
             cls_s = " ".join(a.get("class") or []).lower()
 
-            # Skip navigation, category, tag, social, comments, read-online
             if any(skip in low_h for skip in ("/tag/", "/cat/", "/page/", "facebook.com", "twitter.com", "x.com", "instagram.com", "patreon.com", "paypal.com", "ko-fi.com", "discord", "#comment", "wp-login")):
                 continue
             if "read online" in low_t or "readcomiconline" in h_host:
@@ -2428,7 +3028,6 @@ class MediaDownloader:
 
             seen_hrefs.add(href)
 
-            # Classify
             if is_dlds or is_direct_ext or any(k in h_host for k in ("shriekingtree", "comicfiles")):
                 is_mirror_btn = any(k in low_t for k in ("mirror", "backup", "server 2", "server 3", "alt"))
                 if is_mirror_btn and primary_items:
@@ -2451,7 +3050,6 @@ class MediaDownloader:
                 else:
                     external_links.append({"label": txt or h_host, "url": href})
 
-        # Download cover image for picker/fallback card if needed
         def _fetch_cover_file() -> Optional[Path]:
             if not cover_url or not cover_url.startswith("http"):
                 return None
@@ -2465,9 +3063,7 @@ class MediaDownloader:
                 return None
             return None
 
-        # Multi-volume / multi-part comic page (2+ distinct primary direct links) -> interactive picker!
         if len(primary_items) >= 2:
-            # Ensure labels are unique & clean
             for idx, itm in enumerate(primary_items, 1):
                 if not itm["label"] or itm["label"].lower() in ("download now", "main server", "download"):
                     itm["label"] = f"پارت / جلد {idx}"
@@ -2486,7 +3082,6 @@ class MediaDownloader:
                 "filesize_mb": 0.0,
             }
 
-        # Single-comic page -> stream directly from Main Server -> Mirrors -> Pixeldrain -> MediaFire!
         candidates: List[str] = []
         if primary_items:
             candidates.append(primary_items[0]["url"])
@@ -2508,7 +3103,6 @@ class MediaDownloader:
                 if dl_res:
                     return dl_res
             except DownloaderError as size_err:
-                # If file exceeds limit, still give user clickable direct links!
                 cov_file = _fetch_cover_file()
                 return {
                     "type": "getcomics_links",
@@ -2522,7 +3116,6 @@ class MediaDownloader:
                     "filesize_mb": 0.0,
                 }
 
-        # External-only fallback (e.g., MEGA / MediaFire unavailable)
         if external_links:
             cov_file = _fetch_cover_file()
             return {
