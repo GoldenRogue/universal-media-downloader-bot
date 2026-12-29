@@ -122,6 +122,9 @@ PLATFORM_DOMAINS = {
     "nephobox.com": "TeraBox",
     "momerybox.com": "TeraBox",
     "tibibox.com": "TeraBox",
+    "getcomics.org": "GetComics",
+    "getcomics.info": "GetComics",
+    "getcomics.com": "GetComics",
 }
 
 DISKWALA_DOMAINS = (
@@ -184,10 +187,34 @@ SOUNDCLOUD_DOMAINS = (
     "snd.sc",
 )
 
+TELEGRAM_DOMAINS = (
+    "t.me",
+    "telegram.me",
+    "telegram.dog",
+    "telegram.org",
+    "telesco.pe",
+)
+
+GETCOMICS_DOMAINS = (
+    "getcomics.org",
+    "getcomics.info",
+    "getcomics.com",
+)
+
+GIF_HOST_DOMAINS = (
+    "tenor.com",
+    "media.tenor.com",
+    "giphy.com",
+    "media.giphy.com",
+    "i.giphy.com",
+    "gfycat.com",
+    "redgifs.com",
+)
+
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".opus", ".wma"}
-DOCUMENT_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".pdf", ".apk", ".ipa", ".exe", ".dmg", ".doc", ".docx"}
+DOCUMENT_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".pdf", ".apk", ".ipa", ".exe", ".dmg", ".doc", ".docx", ".cbr", ".cbz", ".cb7", ".cbt", ".epub"}
 
 NEWS_DOMAINS = {
     "bbc.com": "BBC News",
@@ -500,6 +527,10 @@ def detect_platform(url: str) -> str:
         return "Spotify"
     if any(host == d or host.endswith("." + d) for d in SOUNDCLOUD_DOMAINS):
         return "SoundCloud"
+    if any(host == d or host.endswith("." + d) for d in GETCOMICS_DOMAINS):
+        return "GetComics"
+    if any(host == d or host.endswith("." + d) for d in TELEGRAM_DOMAINS):
+        return "Telegram"
 
     for domain, name in PLATFORM_DOMAINS.items():
         if host == domain or host.endswith("." + domain):
@@ -552,8 +583,14 @@ def detect_link_type(url: str) -> str:
     clean_url = url.split("?")[0].lower()
     host = _get_url_host(url)
 
+    # 0. GetComics comic pages & direct downloads
+    if is_getcomics_url(url):
+        return "document"
+
     # 1. Direct file extensions
     ext = Path(clean_url).suffix.lower()
+    if ext in (".gif", ".gifv") or any(host == d or host.endswith("." + d) for d in GIF_HOST_DOMAINS):
+        return "gif"
     if ext in IMAGE_EXTS:
         return "image"
     if ext in AUDIO_EXTS:
@@ -878,6 +915,27 @@ def is_github_url(url: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in GITHUB_DOMAINS)
 
 
+def is_telegram_url(url: str) -> bool:
+    """Check if URL belongs to Telegram (t.me, telegram.me, telegram.dog, etc.)."""
+    host = _get_url_host(url)
+    return any(host == d or host.endswith("." + d) for d in TELEGRAM_DOMAINS)
+
+
+def is_getcomics_url(url: str) -> bool:
+    """Check if URL belongs to GetComics (getcomics.org / getcomics.info)."""
+    host = _get_url_host(url)
+    return any(host == d or host.endswith("." + d) for d in GETCOMICS_DOMAINS)
+
+
+def is_gif_host_url(url: str) -> bool:
+    """Check if URL belongs to a dedicated GIF host (Tenor, Giphy, RedGIFs, etc.) or ends in .gif/.gifv."""
+    if not url:
+        return False
+    host = _get_url_host(url)
+    clean_u = url.split("?")[0].lower()
+    return clean_u.endswith((".gif", ".gifv")) or any(host == d or host.endswith("." + d) for d in GIF_HOST_DOMAINS)
+
+
 def is_reddit_url(url: str) -> bool:
     """Check if URL belongs to Reddit using host and path matching."""
     if not url:
@@ -1027,13 +1085,51 @@ class DownloaderError(Exception):
     pass
 
 
+def is_animated_gif_file(file_path: Path) -> bool:
+    """Return True if file_path is an animated GIF (or animated WebP) with multiple frames."""
+    if not file_path or not file_path.exists() or file_path.stat().st_size < 100:
+        return False
+    try:
+        with open(file_path, "rb") as f:
+            header = f.read(16)
+    except Exception:
+        return False
+
+    is_gif_magic = header.startswith((b"GIF87a", b"GIF89a"))
+    is_webp_magic = len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+    if not (is_gif_magic or is_webp_magic or file_path.suffix.lower() == ".gif"):
+        return False
+
+    if Image:
+        try:
+            with Image.open(file_path) as img:
+                if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                    return True
+                return False
+        except Exception:
+            return is_gif_magic
+    return is_gif_magic
+
+
 def sanitize_image_file(image_path: Path) -> Optional[Path]:
     """
-    Validate that image_path is a real, decodable image and convert it to a standard,
-    clean sRGB JPEG. This guarantees Telegram never rejects it with IMAGE_PROCESS_FAILED.
+    Validate that image_path is a real, decodable image and convert static photos to a standard,
+    clean sRGB JPEG. Preserves animated GIFs untouched so Telegram can send them as Animations!
     """
     if not image_path or not image_path.exists() or image_path.stat().st_size < 100:
         return None
+    # Preserve animated GIFs without flattening them to static JPEG
+    if is_animated_gif_file(image_path):
+        try:
+            with open(image_path, "rb") as f:
+                hdr = f.read(6)
+            if hdr.startswith((b"GIF87a", b"GIF89a")) and image_path.suffix.lower() != ".gif":
+                gif_target = image_path.with_suffix(".gif")
+                image_path.replace(gif_target)
+                return gif_target
+        except Exception:
+            pass
+        return image_path
     try:
         if not Image:
             return image_path
@@ -1348,9 +1444,9 @@ class MediaDownloader:
                 text=True,
                 timeout=10,
             )
-            return "Audio:" in (proc.stderr or "")
+            return bool(re.search(r"Stream #\d+:\d+.*Audio:", proc.stderr or ""))
         except Exception:
-            return True
+            return False
 
     def _extract_video_thumbnail(self, video_path: Path, temp_dir: Path) -> Optional[Path]:
         """Extract a crisp preview frame from video using FFmpeg for Telegram."""
@@ -1482,6 +1578,71 @@ class MediaDownloader:
                 continue
         return None
 
+    def _ensure_telegram_gif_file(self, file_path: Path, temp_dir: Path) -> Path:
+        """
+        Ensure a GIF/animation file will ALWAYS render as a looping GIF in Telegram's send_animation:
+        - Native .gif files are kept as-is (Telegram auto-converts them to animations).
+        - .mp4 files with an audio track have audio stripped (-an) so Telegram doesn't turn them into videos.
+        - .webm/.mkv/.mov or animated .webp files are converted to silent H.264 MP4 (-an -pix_fmt yuv420p).
+        """
+        if not file_path or not file_path.exists():
+            return file_path
+        ext = file_path.suffix.lower()
+        try:
+            with open(file_path, "rb") as f:
+                hdr = f.read(12)
+        except Exception:
+            hdr = b""
+
+        if hdr.startswith((b"GIF87a", b"GIF89a")):
+            if ext != ".gif":
+                target = file_path.with_suffix(".gif")
+                file_path.replace(target)
+                return target
+            return file_path
+
+        if ext == ".mp4":
+            if not self._has_audio_stream(file_path):
+                return file_path
+            out_mp4 = temp_dir / f"gif_silent_{uuid.uuid4().hex[:8]}.mp4"
+            try:
+                cmd = [
+                    FFMPEG_EXE, "-y", "-i", str(file_path),
+                    "-c:v", "copy", "-an", "-movflags", "+faststart",
+                    str(out_mp4),
+                ]
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+                if res.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 200:
+                    try:
+                        file_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    return out_mp4
+            except Exception as e:
+                logger.debug("Could not strip audio for GIF mp4: %s", e)
+            return file_path
+
+        # Animated WebP or WebM/MKV/MOV -> convert to silent H.264 MP4
+        out_mp4 = temp_dir / f"gif_conv_{uuid.uuid4().hex[:8]}.mp4"
+        try:
+            cmd = [
+                FFMPEG_EXE, "-y", "-i", str(file_path),
+                "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                str(out_mp4),
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+            if res.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 200:
+                try:
+                    file_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return out_mp4
+        except Exception as e:
+            logger.debug("Could not convert animation to MP4: %s", e)
+        return file_path
+
     @staticmethod
     def _extract_twitter_raw_items(tw: Dict[str, Any], root_data: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """Extract normalized list of media items (video/gif/photo) from a fxTwitter/vxTwitter tweet dict."""
@@ -1489,11 +1650,17 @@ class MediaDownloader:
         raw_items: List[Dict[str, Any]] = []
 
         if isinstance(media, dict) and media.get("all"):
-            raw_items = list(media.get("all", []))
+            for it in media.get("all", []):
+                c_it = dict(it)
+                if str(c_it.get("type") or "").lower() in ("gif", "animated_gif") or "tweet_video" in str(c_it.get("url") or "").lower():
+                    c_it["type"] = "gif"
+                raw_items.append(c_it)
         elif isinstance(media, dict) and (media.get("videos") or media.get("photos")):
             for v in media.get("videos", []):
                 v_item = dict(v)
-                v_item["type"] = "video"
+                v_type_raw = str(v.get("type") or "").lower()
+                v_url_raw = str(v.get("url") or "").lower()
+                v_item["type"] = "gif" if (v_type_raw in ("gif", "animated_gif") or "tweet_video" in v_url_raw) else "video"
                 raw_items.append(v_item)
             for p in media.get("photos", []):
                 p_item = dict(p)
@@ -1620,12 +1787,24 @@ class MediaDownloader:
             return u
 
         def _dl_one(idx: int, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            itype = item.get("type")
-            is_video = (itype in ("video", "gif")) or (".mp4" in (item.get("url") or "").lower())
+            itype = str(item.get("type") or "").lower()
+            raw_u_low = str(item.get("url") or "").lower()
+            is_gif = (
+                itype in ("gif", "animated_gif", "animation")
+                or "tweet_video" in raw_u_low
+                or any(
+                    "tweet_video" in str(f.get("url") or "").lower()
+                    for sk in ("formats", "variants")
+                    for f in (item.get(sk) or [])
+                )
+            )
+            is_video = is_gif or (itype == "video") or (".mp4" in raw_u_low)
             if is_video:
                 vid_url = _select_video_url(item)
                 if not vid_url:
                     return None
+                if "tweet_video" in vid_url.lower():
+                    is_gif = True
                 fpath = temp_dir / f"{prefix}_{tid}_{idx}.mp4"
                 try:
                     r = requests.get(vid_url, headers=headers, stream=True, timeout=35)
@@ -1635,6 +1814,8 @@ class MediaDownloader:
                                 if chunk:
                                     f.write(chunk)
                         if fpath.exists() and fpath.stat().st_size > 200:
+                            if is_gif:
+                                fpath = self._ensure_telegram_gif_file(fpath, temp_dir)
                             thumb_f = self._extract_video_thumbnail(fpath, temp_dir)
                             v_w = item.get("width")
                             v_h = item.get("height")
@@ -1646,7 +1827,7 @@ class MediaDownloader:
                                 v_dur = v_dur or pdur
                             return {
                                 "idx": idx,
-                                "type": "gif" if itype == "gif" else "video",
+                                "type": "gif" if is_gif else "video",
                                 "file": fpath,
                                 "direct_url": vid_url,
                                 "duration": v_dur,
@@ -1857,6 +2038,506 @@ class MediaDownloader:
             logger.warning("Error in Twitter extraction: %s", e)
 
         return None
+
+    def _http_get_getcomics(self, url: str, headers: Dict[str, str], timeout: int = 25, stream: bool = False):
+        """HTTP GET with curl_cffi Chrome impersonation (Cloudflare-friendly) and requests fallback."""
+        if cffi_requests is not None:
+            try:
+                return cffi_requests.get(
+                    url,
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=True,
+                    stream=stream,
+                    impersonate="chrome124",
+                )
+            except Exception as ce:
+                logger.debug("curl_cffi GetComics GET failed (%s), falling back to requests", ce)
+        return requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=stream)
+
+    def _resolve_getcomics_download_url(self, dl_url: str, referer: str, headers: Dict[str, str]) -> Optional[str]:
+        """Resolve GetComics /dlds/, Pixeldrain, MediaFire, or direct comic file URLs to a direct file stream URL."""
+        if not dl_url or not dl_url.startswith("http"):
+            return None
+        low = dl_url.lower()
+        host = _get_url_host(dl_url)
+
+        # 1. Pixeldrain -> direct file API
+        m_pd = re.search(r"pixeldrain\.com/(?:u|api/file)/([a-zA-Z0-9_-]+)", dl_url, re.IGNORECASE)
+        if m_pd:
+            return f"https://pixeldrain.com/api/file/{m_pd.group(1)}"
+
+        # 2. MediaFire -> scrape direct downloadButton href
+        if "mediafire.com" in host and "/file/" in low:
+            try:
+                r_mf = self._http_get_getcomics(dl_url, headers=headers, timeout=20, stream=False)
+                if r_mf.status_code == 200 and r_mf.text:
+                    if BeautifulSoup:
+                        soup_mf = BeautifulSoup(r_mf.text, "html.parser")
+                        btn = soup_mf.find("a", id="downloadButton")
+                        if btn and btn.get("href") and btn["href"].startswith("http"):
+                            return btn["href"]
+                    m_mf = re.search(r'https?://download\d+\.mediafire\.com/[^"\'\s<>]+', r_mf.text)
+                    if m_mf:
+                        return m_mf.group(0)
+            except Exception as mf_e:
+                logger.debug("MediaFire resolution failed for %s: %s", dl_url, mf_e)
+            return None
+
+        # 3. GetComics /dlds/ or /go.php-urls/ or direct file servers
+        if (
+            is_getcomics_url(dl_url)
+            or any(low.split("?")[0].endswith(ext) for ext in (".cbr", ".cbz", ".cb7", ".cbt", ".zip", ".rar", ".pdf", ".epub"))
+            or any(k in host for k in ("shriekingtree", "comicfiles", "getcomics"))
+        ):
+            return dl_url
+
+        return None
+
+    def _stream_getcomics_file(
+        self,
+        candidate_urls: List[str],
+        temp_dir: Path,
+        title: str,
+        referer: str,
+        cover_url: Optional[str] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Try streaming a comic file from prioritized candidate URLs with live progress and cover thumbnail."""
+        base_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept": "*/*",
+            "Referer": referer or "https://getcomics.org/",
+        }
+        active_limit = self._get_effective_upload_limit_mb()
+        last_too_large_mb = 0.0
+
+        for raw_u in candidate_urls:
+            resolved = self._resolve_getcomics_download_url(raw_u, referer, base_headers)
+            if not resolved:
+                continue
+            try:
+                resp = self._http_get_getcomics(resolved, headers=base_headers, timeout=60, stream=True)
+                if resp.status_code not in (200, 206):
+                    continue
+
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ct and not any(
+                    str(getattr(resp, "url", resolved)).split("?")[0].lower().endswith(e)
+                    for e in (".cbr", ".cbz", ".zip", ".rar", ".pdf", ".cb7", ".cbt", ".epub")
+                ):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    continue
+
+                total_bytes = int(resp.headers.get("Content-Length") or 0)
+                if total_bytes > 0 and (total_bytes / (1024 * 1024)) > active_limit:
+                    last_too_large_mb = total_bytes / (1024 * 1024)
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    continue
+
+                # Determine clean filename preserving comic extension (.cbr/.cbz/.zip/.rar/.pdf)
+                fname = ""
+                cd = resp.headers.get("Content-Disposition") or ""
+                m_cd_star = re.search(r"filename\*=UTF-8''([^;\r\n]+)", cd, re.IGNORECASE)
+                m_cd = re.search(r'filename="?([^";\r\n]+)"?', cd, re.IGNORECASE)
+                if m_cd_star:
+                    fname = unquote(m_cd_star.group(1)).strip()
+                elif m_cd:
+                    fname = unquote(m_cd.group(1)).strip()
+
+                final_url = str(getattr(resp, "url", resolved) or resolved)
+                if not fname:
+                    path_name = unquote(Path(final_url.split("?")[0]).name).strip()
+                    if "." in path_name and len(path_name) > 4:
+                        fname = path_name
+
+                # Sanitize filename
+                fname = re.sub(r'[\\/:*?"<>|]+', "_", fname).strip(" .")
+                ext = Path(fname).suffix.lower() if fname else ""
+                valid_comic_exts = {".cbr", ".cbz", ".cb7", ".cbt", ".zip", ".rar", ".7z", ".pdf", ".epub"}
+                if ext not in valid_comic_exts:
+                    if "pdf" in ct:
+                        ext = ".pdf"
+                    elif "rar" in ct:
+                        ext = ".cbr"
+                    elif "zip" in ct:
+                        ext = ".cbz"
+                    else:
+                        ext = ".cbz"
+                    safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", (title or "GetComics_Issue"))[:80].strip(" .") or "GetComics_Issue"
+                    fname = f"{safe_stem}{ext}"
+                elif len(fname) > 110:
+                    fname = fname[: 110 - len(ext)] + ext
+
+                fpath = temp_dir / fname
+                downloaded = 0
+                start_t = time.time()
+                first_chunk_checked = False
+                aborted_html = False
+                aborted_large = False
+
+                with open(fpath, "wb") as f:
+                    for chunk in resp.iter_content(STREAM_CHUNK_SIZE):
+                        if not chunk:
+                            continue
+                        if not first_chunk_checked:
+                            first_chunk_checked = True
+                            head_low = chunk[:256].lstrip().lower()
+                            if head_low.startswith((b"<!doctype html", b"<html", b"<?xml")):
+                                aborted_html = True
+                                break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if (downloaded / (1024 * 1024)) > active_limit:
+                            aborted_large = True
+                            last_too_large_mb = downloaded / (1024 * 1024)
+                            break
+                        if progress_callback and total_bytes > 0:
+                            elapsed = max(0.1, time.time() - start_t)
+                            speed = downloaded / elapsed
+                            pct = min(99.0, (downloaded / total_bytes) * 100.0)
+                            eta = (total_bytes - downloaded) / speed if speed > 0 else 0
+                            progress_callback({
+                                "percent": pct,
+                                "downloaded": downloaded,
+                                "total": total_bytes,
+                                "speed": speed,
+                                "eta": eta,
+                            })
+
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+                if aborted_html or aborted_large:
+                    fpath.unlink(missing_ok=True)
+                    continue
+
+                if fpath.exists() and fpath.stat().st_size > 2048:
+                    # Download comic cover art thumbnail for Telegram document preview
+                    thumb_path = None
+                    if cover_url and cover_url.startswith("http"):
+                        try:
+                            rc = self._http_get_getcomics(cover_url, headers=base_headers, timeout=12, stream=False)
+                            if rc.status_code == 200 and rc.content:
+                                raw_cov = temp_dir / "comic_cover.jpg"
+                                raw_cov.write_bytes(rc.content)
+                                clean_cov = sanitize_image_file(raw_cov)
+                                if clean_cov and clean_cov.exists():
+                                    # Telegram document thumbnail must be <= 320x320 JPEG < 200 KB
+                                    if Image:
+                                        with Image.open(clean_cov) as im:
+                                            if im.mode != "RGB":
+                                                im = im.convert("RGB")
+                                            im.thumbnail((320, 320), getattr(Image, "Resampling", Image).LANCZOS)
+                                            t_out = temp_dir / "comic_thumb.jpg"
+                                            im.save(t_out, "JPEG", quality=85, optimize=True)
+                                            thumb_path = t_out
+                                    else:
+                                        thumb_path = clean_cov
+                        except Exception:
+                            pass
+
+                    mb = fpath.stat().st_size / (1024 * 1024)
+                    return {
+                        "type": "document",
+                        "platform": "GetComics",
+                        "file_path": fpath,
+                        "file_paths": [fpath],
+                        "dir_path": temp_dir,
+                        "title": title or fpath.stem,
+                        "uploader": "GetComics",
+                        "duration": 0,
+                        "thumbnail": cover_url,
+                        "thumb_file": thumb_path,
+                        "filesize_mb": mb,
+                    }
+            except Exception as dl_e:
+                logger.debug("GetComics candidate %s failed: %s", raw_u, dl_e)
+                continue
+
+        if last_too_large_mb > 0:
+            raise DownloaderError(
+                f"حجم کمیک ({last_too_large_mb:.1f} MB) از حداکثر سقف مجاز ({active_limit:.0f} MB) بیشتر است."
+            )
+        return None
+
+    def _download_getcomics(
+        self,
+        url: str,
+        temp_dir: Path,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Full GetComics.org / GetComics.info extractor:
+        - Direct /dlds/ or comic file links -> streams directly as Telegram document with comic extension (.cbr/.cbz/.zip/.pdf)
+        - Single-comic post pages -> automatically downloads from Main Server / Mirror / Pixeldrain / MediaFire with cover thumbnail
+        - Multi-volume / multi-part pages -> returns interactive picker with cover art so user picks any volume/part
+        - Fallback -> returns cover + direct clickable links if all servers are external-only (e.g. Mega only)
+        """
+        if not requests:
+            raise DownloaderError("requests library is required for GetComics.")
+
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+        low_u = url.lower()
+        clean_path = low_u.split("?")[0]
+
+        # Case 1: Direct GetComics download redirect (/dlds/ or /go.php-urls/) or direct comic file
+        if "/dlds/" in low_u or "/go.php" in low_u or any(clean_path.endswith(e) for e in (".cbr", ".cbz", ".cb7", ".cbt", ".zip", ".rar", ".pdf", ".epub")):
+            res = self._stream_getcomics_file(
+                [url],
+                temp_dir=temp_dir,
+                title=Path(unquote(clean_path)).stem or "GetComics Issue",
+                referer="https://getcomics.org/",
+                progress_callback=progress_callback,
+            )
+            if res:
+                return res
+            raise DownloaderError("دانلود مستقیم این لینک GetComics ناموفق بود. ممکن است لینک منقضی یا محافظت‌شده باشد.")
+
+        # Case 2: GetComics post page -> parse title, cover, and download buttons
+        resp = self._http_get_getcomics(url, headers=headers, timeout=25, stream=False)
+        if resp.status_code != 200 or not resp.text:
+            raise DownloaderError(f"دسترسی به صفحه GetComics ممکن نشد (کد {resp.status_code}).")
+
+        if not BeautifulSoup:
+            raise DownloaderError("BeautifulSoup برای خواندن صفحه GetComics نصب نیست.")
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        page_url = str(getattr(resp, "url", url) or url)
+
+        # Title
+        title_el = soup.find("h1") or soup.find("meta", property="og:title") or soup.find("title")
+        raw_title = ""
+        if title_el:
+            raw_title = (title_el.get("content") if title_el.name == "meta" else title_el.get_text(" ", strip=True)) or ""
+        title = re.sub(r"\s*[-–|]\s*GetComics.*$", "", raw_title, flags=re.IGNORECASE).strip() or "GetComics Issue"
+
+        # Cover image
+        cover_url = None
+        cov_div = soup.find("div", class_="post-header-image")
+        if cov_div:
+            cov_img = cov_div.find("img")
+            if cov_img:
+                cover_url = cov_img.get("data-src") or cov_img.get("src")
+        if not cover_url:
+            og_img = soup.find("meta", property="og:image")
+            if og_img and og_img.get("content"):
+                cover_url = og_img["content"].strip()
+
+        # Scan article content for download buttons
+        content_root = soup.find("section", class_="post-contents") or soup.find("article") or soup
+
+        # Extract quick metadata line (Year / Size)
+        page_text = content_root.get_text("\n", strip=True)
+        meta_bits = []
+        m_yr = re.search(r"Year\s*:\s*([0-9]{4}(?:\s*[-–]\s*[0-9]{4})?)", page_text, re.IGNORECASE)
+        m_sz = re.search(r"Size\s*:\s*([0-9.,]+\s*(?:MB|GB|KB))", page_text, re.IGNORECASE)
+        if m_yr:
+            meta_bits.append(f"سال: {m_yr.group(1).strip()}")
+        if m_sz:
+            meta_bits.append(f"حجم: {m_sz.group(1).strip()}")
+        meta_summary = " | ".join(meta_bits)
+
+        def _extract_context_label(a_tag) -> str:
+            """Look at preceding sibling/parent heading/bold text to label multi-part GetComics buttons."""
+            btn_txt = (a_tag.get_text(" ", strip=True) or a_tag.get("title") or "").strip()
+            generic_btn = re.sub(r"[^a-z0-9 ]+", "", btn_txt.lower()).strip()
+            is_generic = generic_btn in (
+                "", "download now", "main server", "download", "direct download",
+                "mirror download", "mirror", "download main server", "server 1", "server 2",
+            )
+            if not is_generic and len(btn_txt) >= 3:
+                return btn_txt[:60]
+
+            # Walk up to button wrapper and inspect previous sibling text
+            node = a_tag
+            for _ in range(3):
+                parent = node.parent
+                if not parent:
+                    break
+                cls_str = " ".join(parent.get("class") or []).lower()
+                if any(k in cls_str for k in ("aio-button", "aio-pulse", "wp-block-button")):
+                    node = parent
+                else:
+                    break
+
+            prev = node.find_previous_sibling()
+            steps = 0
+            while prev and steps < 3:
+                ptxt = prev.get_text(" ", strip=True)
+                if ptxt and len(ptxt) <= 110 and not any(skip in ptxt.lower() for skip in ("read online", "mega", "mediafire", "note:", "how to download")):
+                    return ptxt[:60]
+                prev = prev.find_previous_sibling()
+                steps += 1
+            return btn_txt[:60] or "Download Now"
+
+        # Collect candidate download links in document order
+        primary_items: List[Dict[str, Any]] = []
+        fallback_hosts: List[str] = []
+        external_links: List[Dict[str, str]] = []
+        seen_hrefs = set()
+
+        for a in content_root.find_all("a", href=True):
+            href = (a.get("href") or "").strip()
+            if not href.startswith("http") or href in seen_hrefs:
+                continue
+            low_h = href.lower()
+            h_host = _get_url_host(href)
+            txt = (a.get_text(" ", strip=True) or a.get("title") or "").strip()
+            low_t = txt.lower()
+            cls_s = " ".join(a.get("class") or []).lower()
+
+            # Skip navigation, category, tag, social, comments, read-online
+            if any(skip in low_h for skip in ("/tag/", "/cat/", "/page/", "facebook.com", "twitter.com", "x.com", "instagram.com", "patreon.com", "paypal.com", "ko-fi.com", "discord", "#comment", "wp-login")):
+                continue
+            if "read online" in low_t or "readcomiconline" in h_host:
+                continue
+
+            is_dlds = ("/dlds/" in low_h or "/go.php" in low_h)
+            is_direct_ext = any(low_h.split("?")[0].endswith(e) for e in (".cbr", ".cbz", ".cb7", ".cbt", ".zip", ".rar", ".pdf", ".epub"))
+            is_aio_btn = any(k in cls_s for k in ("aio-red", "aio-blue", "aio-orange", "aio-purple", "aio-green"))
+            is_pixeldrain = "pixeldrain.com" in h_host
+            is_mediafire = "mediafire.com" in h_host
+            is_mega = "mega.nz" in h_host or "mega.co.nz" in h_host
+            is_terabox_or_other = any(k in h_host for k in ("terabox", "userscloud", "gofile", "drive.google", "dropbox", "zippyshare", "ufile", "workupload", "1fichier", "send.cm", "krakenfiles"))
+
+            if not (is_dlds or is_direct_ext or is_aio_btn or is_pixeldrain or is_mediafire or is_mega or is_terabox_or_other):
+                continue
+
+            seen_hrefs.add(href)
+
+            # Classify
+            if is_dlds or is_direct_ext or any(k in h_host for k in ("shriekingtree", "comicfiles")):
+                is_mirror_btn = any(k in low_t for k in ("mirror", "backup", "server 2", "server 3", "alt"))
+                if is_mirror_btn and primary_items:
+                    primary_items[-1]["mirrors"].append(href)
+                else:
+                    lbl = _extract_context_label(a)
+                    primary_items.append({"label": lbl, "url": href, "mirrors": []})
+                external_links.append({"label": txt or "Main Server", "url": href})
+            elif is_pixeldrain or is_mediafire:
+                fallback_hosts.append(href)
+                if primary_items:
+                    primary_items[-1]["mirrors"].append(href)
+                host_lbl = "Pixeldrain" if is_pixeldrain else "MediaFire"
+                external_links.append({"label": txt or host_lbl, "url": href})
+            elif is_mega or is_terabox_or_other or is_aio_btn:
+                if is_mega:
+                    external_links.append({"label": txt or "MEGA", "url": href})
+                elif "torrent" in low_t or "magnet:" in low_h:
+                    external_links.append({"label": txt or "Torrent", "url": href})
+                else:
+                    external_links.append({"label": txt or h_host, "url": href})
+
+        # Download cover image for picker/fallback card if needed
+        def _fetch_cover_file() -> Optional[Path]:
+            if not cover_url or not cover_url.startswith("http"):
+                return None
+            try:
+                rc = self._http_get_getcomics(cover_url, headers=headers, timeout=12, stream=False)
+                if rc.status_code == 200 and rc.content:
+                    cov_p = temp_dir / "getcomics_cover.jpg"
+                    cov_p.write_bytes(rc.content)
+                    return sanitize_image_file(cov_p) or cov_p
+            except Exception:
+                return None
+            return None
+
+        # Multi-volume / multi-part comic page (2+ distinct primary direct links) -> interactive picker!
+        if len(primary_items) >= 2:
+            # Ensure labels are unique & clean
+            for idx, itm in enumerate(primary_items, 1):
+                if not itm["label"] or itm["label"].lower() in ("download now", "main server", "download"):
+                    itm["label"] = f"پارت / جلد {idx}"
+            cov_file = _fetch_cover_file()
+            return {
+                "type": "getcomics_picker",
+                "platform": "GetComics",
+                "dir_path": temp_dir,
+                "file_path": cov_file,
+                "title": title,
+                "meta_summary": meta_summary,
+                "source_url": page_url,
+                "cover_url": cover_url,
+                "items": primary_items[:32],
+                "external_links": external_links[:8],
+                "filesize_mb": 0.0,
+            }
+
+        # Single-comic page -> stream directly from Main Server -> Mirrors -> Pixeldrain -> MediaFire!
+        candidates: List[str] = []
+        if primary_items:
+            candidates.append(primary_items[0]["url"])
+            candidates.extend(primary_items[0].get("mirrors") or [])
+        for fh_u in fallback_hosts:
+            if fh_u not in candidates:
+                candidates.append(fh_u)
+
+        if candidates:
+            try:
+                dl_res = self._stream_getcomics_file(
+                    candidates,
+                    temp_dir=temp_dir,
+                    title=title,
+                    referer=page_url,
+                    cover_url=cover_url,
+                    progress_callback=progress_callback,
+                )
+                if dl_res:
+                    return dl_res
+            except DownloaderError as size_err:
+                # If file exceeds limit, still give user clickable direct links!
+                cov_file = _fetch_cover_file()
+                return {
+                    "type": "getcomics_links",
+                    "platform": "GetComics",
+                    "dir_path": temp_dir,
+                    "file_path": cov_file,
+                    "title": title,
+                    "meta_summary": f"{meta_summary}\n⚠️ {size_err}".strip(),
+                    "source_url": page_url,
+                    "external_links": external_links[:8] or [{"label": "دانلود مستقیم", "url": candidates[0]}],
+                    "filesize_mb": 0.0,
+                }
+
+        # External-only fallback (e.g., MEGA / MediaFire unavailable)
+        if external_links:
+            cov_file = _fetch_cover_file()
+            return {
+                "type": "getcomics_links",
+                "platform": "GetComics",
+                "dir_path": temp_dir,
+                "file_path": cov_file,
+                "title": title,
+                "meta_summary": meta_summary,
+                "source_url": page_url,
+                "external_links": external_links[:8],
+                "filesize_mb": 0.0,
+            }
+
+        raise DownloaderError("لینک دانلودی در این صفحه GetComics پیدا نشد. لطفاً مطمئن شوید لینک مربوط به صفحه یک کمیک است.")
 
     def _download_terabox(
         self,
@@ -3615,27 +4296,101 @@ class MediaDownloader:
             )
         }
 
-        # Step 1: Direct image link (i.redd.it, preview.redd.it, or image extensions)
+        def _reddit_post_is_gif() -> bool:
+            if ".gif" in clean_url.lower() or "format=mp4" in url.lower() or is_gif_host_url(url):
+                return True
+            m_cid = re.search(r"/comments/([a-zA-Z0-9]+)", clean_url)
+            if not m_cid:
+                return False
+            try:
+                j_resp = requests.get(
+                    f"https://www.reddit.com/comments/{m_cid.group(1)}.json",
+                    headers={"User-Agent": "python:universal_media_bot:v3.5"},
+                    timeout=5,
+                )
+                if j_resp.status_code == 200:
+                    j_data = j_resp.json()
+                    if isinstance(j_data, list) and j_data:
+                        post = j_data[0].get("data", {}).get("children", [{}])[0].get("data", {})
+                        if post.get("is_gif"):
+                            return True
+                        for mk in ("secure_media", "media"):
+                            rv = (post.get(mk) or {}).get("reddit_video") or {}
+                            if rv.get("is_gif"):
+                                return True
+                        dest_u = str(post.get("url_overridden_by_dest") or post.get("url") or "").lower()
+                        if ".gif" in dest_u or is_gif_host_url(dest_u):
+                            return True
+            except Exception:
+                pass
+            return False
+
+        post_is_gif = _reddit_post_is_gif()
+
+        def _finalize_reddit_result(res_dict: Dict[str, Any], force_gif: bool = False) -> Dict[str, Any]:
+            if not res_dict:
+                return res_dict
+            fp = res_dict.get("file_path")
+            if fp and Path(fp).exists():
+                p_fp = Path(fp)
+                if force_gif or post_is_gif or is_animated_gif_file(p_fp):
+                    fixed = self._ensure_telegram_gif_file(p_fp, temp_dir)
+                    res_dict["file_path"] = fixed
+                    res_dict["file_paths"] = [fixed]
+                    res_dict["type"] = "gif"
+                    res_dict["filesize_mb"] = fixed.stat().st_size / (1024 * 1024)
+                    if fixed.suffix.lower() == ".mp4" and not res_dict.get("thumb_file"):
+                        res_dict["thumb_file"] = self._extract_video_thumbnail(fixed, temp_dir)
+            return res_dict
+
+        # Step 1: Direct image/GIF link (i.redd.it, preview.redd.it, or image extensions)
         if host in ("i.redd.it", "preview.redd.it") or host.endswith(".i.redd.it") or any(clean_url.lower().endswith(ext) for ext in IMAGE_EXTS):
             try:
-                r = requests.get(clean_url, headers=headers, stream=True, timeout=30)
+                r = requests.get(url, headers=headers, stream=True, timeout=30)
                 if r.status_code == 200:
-                    ext = Path(clean_url).suffix or ".jpg"
-                    if ext.lower() not in IMAGE_EXTS:
+                    ct = (r.headers.get("Content-Type") or "").lower()
+                    ext = Path(clean_url).suffix.lower()
+                    if "mp4" in ct:
+                        ext = ".mp4"
+                    elif "gif" in ct:
+                        ext = ".gif"
+                    elif ext not in IMAGE_EXTS:
                         ext = ".jpg"
-                    fpath = temp_dir / f"reddit_image_{uuid.uuid4().hex[:8]}{ext}"
+                    fpath = temp_dir / f"reddit_media_{uuid.uuid4().hex[:8]}{ext}"
                     with open(fpath, "wb") as f:
                         for chunk in r.iter_content(STREAM_CHUNK_SIZE):
                             f.write(chunk)
+                    if ext == ".mp4":
+                        if fpath.exists() and fpath.stat().st_size > 200:
+                            is_g = post_is_gif or (".gif" in url.lower()) or (not self._has_audio_stream(fpath))
+                            if is_g:
+                                fpath = self._ensure_telegram_gif_file(fpath, temp_dir)
+                            thumb_f = self._extract_video_thumbnail(fpath, temp_dir)
+                            pw, ph, pdur = self.probe_video_metadata(fpath)
+                            return {
+                                "type": "gif" if is_g else "video",
+                                "file_path": fpath,
+                                "file_paths": [fpath],
+                                "dir_path": temp_dir,
+                                "title": "Reddit GIF" if is_g else "Reddit Video",
+                                "uploader": "Reddit",
+                                "duration": pdur,
+                                "width": pw,
+                                "height": ph,
+                                "thumbnail": clean_url,
+                                "thumb_file": thumb_f,
+                                "filesize_mb": fpath.stat().st_size / (1024 * 1024),
+                            }
                     valid_img = sanitize_image_file(fpath) or fpath
                     if valid_img.exists() and valid_img.stat().st_size > 100:
+                        is_g = is_animated_gif_file(valid_img)
                         mb = valid_img.stat().st_size / (1024 * 1024)
                         return {
-                            "type": "photo",
+                            "type": "gif" if is_g else "photo",
                             "file_path": valid_img,
                             "file_paths": [valid_img],
                             "dir_path": temp_dir,
-                            "title": "Reddit Image",
+                            "title": "Reddit GIF" if is_g else "Reddit Image",
                             "uploader": "Reddit",
                             "duration": 0,
                             "thumbnail": clean_url,
@@ -3658,7 +4413,7 @@ class MediaDownloader:
                     res["title"] = res.get("title") or "Reddit Video"
                     if res["title"] == "HLSPlaylist":
                         res["title"] = "Reddit Video"
-                    return res
+                    return _finalize_reddit_result(res)
             except Exception as e:
                 logger.info("Direct v.redd.it HLS download failed: %s", e)
 
@@ -3761,21 +4516,23 @@ class MediaDownloader:
                             if res:
                                 res["platform"] = "Reddit"
                                 res["title"] = post_title
-                                return res
+                                return _finalize_reddit_result(res)
                         except Exception as e:
                             logger.info("yt-dlp via Jackhammer HLS failed: %s", e)
 
                 # If resolved to i.redd.it / image URL
                 elif any(resolved_media.lower().endswith(ext) for ext in IMAGE_EXTS) or "i.redd.it" in resolved_media or "preview.redd.it" in resolved_media:
-                    fpath = temp_dir / f"reddit_image_{uuid.uuid4().hex[:8]}.jpg"
+                    r_ext = ".gif" if ".gif" in resolved_media.lower() else ".jpg"
+                    fpath = temp_dir / f"reddit_image_{uuid.uuid4().hex[:8]}{r_ext}"
                     r_img = requests.get(resolved_media, headers=headers, timeout=25)
                     if r_img.status_code == 200 and r_img.content:
                         fpath.write_bytes(r_img.content)
                         clean_img = sanitize_image_file(fpath) or fpath
                         if clean_img.exists() and clean_img.stat().st_size > 100:
+                            is_g = is_animated_gif_file(clean_img)
                             mb = clean_img.stat().st_size / (1024 * 1024)
                             return {
-                                "type": "photo",
+                                "type": "gif" if is_g else "photo",
                                 "file_path": clean_img,
                                 "file_paths": [clean_img],
                                 "dir_path": temp_dir,
@@ -3811,7 +4568,7 @@ class MediaDownloader:
                                 if res:
                                     res["platform"] = "Reddit"
                                     res["title"] = page_title
-                                    return res
+                                    return _finalize_reddit_result(res)
                             except Exception as e:
                                 logger.info("yt-dlp via RapidSave HLS failed, trying direct stream: %s", e)
 
@@ -3828,7 +4585,7 @@ class MediaDownloader:
                             if fpath.exists() and fpath.stat().st_size > 1000:
                                 mb = fpath.stat().st_size / (1024 * 1024)
                                 thumb_file = self._extract_video_thumbnail(fpath, temp_dir)
-                                return {
+                                return _finalize_reddit_result({
                                     "type": "video",
                                     "file_path": fpath,
                                     "file_paths": [fpath],
@@ -3839,7 +4596,7 @@ class MediaDownloader:
                                     "thumbnail": None,
                                     "thumb_file": thumb_file,
                                     "filesize_mb": mb,
-                                }
+                                })
             except Exception as rs_err:
                 logger.debug("Save service extraction failed: %s", rs_err)
 
@@ -3873,7 +4630,7 @@ class MediaDownloader:
                             if res:
                                 res["platform"] = "Reddit"
                                 res["title"] = title
-                                return res
+                                return _finalize_reddit_result(res)
                         except Exception:
                             pass
 
@@ -3887,7 +4644,7 @@ class MediaDownloader:
                         if fpath.exists() and fpath.stat().st_size > 1000:
                             mb = fpath.stat().st_size / (1024 * 1024)
                             thumb_file = self._extract_video_thumbnail(fpath, temp_dir)
-                            return {
+                            return _finalize_reddit_result({
                                 "type": "video",
                                 "file_path": fpath,
                                 "file_paths": [fpath],
@@ -3898,7 +4655,7 @@ class MediaDownloader:
                                 "thumbnail": None,
                                 "thumb_file": thumb_file,
                                 "filesize_mb": mb,
-                            }
+                            }, force_gif=(".gif" in vid_content.lower()))
 
                 # Check images
                 img_metas = soup.find_all("meta", property="og:image")
@@ -3924,9 +4681,10 @@ class MediaDownloader:
                             logger.warning("Error downloading reddit image %s: %s", i_url, e)
 
                     if len(downloaded_images) == 1:
+                        is_g = is_animated_gif_file(downloaded_images[0])
                         mb = downloaded_images[0].stat().st_size / (1024 * 1024)
                         return {
-                            "type": "photo",
+                            "type": "gif" if is_g else "photo",
                             "file_path": downloaded_images[0],
                             "file_paths": downloaded_images,
                             "dir_path": temp_dir,
@@ -3957,7 +4715,7 @@ class MediaDownloader:
             res = self._download_ytdlp(clean_url, temp_dir, progress_callback=progress_callback)
             if res:
                 res["platform"] = "Reddit"
-                return res
+                return _finalize_reddit_result(res)
         except Exception as e:
             logger.debug("Direct yt-dlp Reddit download failed: %s", e)
 
@@ -4793,15 +5551,19 @@ class MediaDownloader:
             fpath = temp_dir / f"image_{uuid.uuid4().hex[:8]}{ext}"
             r = requests.get(url, headers=headers, stream=True, timeout=25)
             if r.status_code == 200:
+                ct = (r.headers.get("Content-Type") or "").lower()
+                if "gif" in ct and fpath.suffix.lower() != ".gif":
+                    fpath = fpath.with_suffix(".gif")
                 with open(fpath, "wb") as f:
                     for chunk in r.iter_content(STREAM_CHUNK_SIZE):
                         f.write(chunk)
                 valid = sanitize_image_file(fpath) or fpath
                 if valid.exists() and valid.stat().st_size > 100:
+                    is_g = is_animated_gif_file(valid)
                     mb = valid.stat().st_size / (1024 * 1024)
-                    fname = Path(clean_url).stem.replace("-", " ").replace("_", " ") or "Image"
+                    fname = Path(clean_url).stem.replace("-", " ").replace("_", " ") or ("GIF" if is_g else "Image")
                     return {
-                        "type": "photo",
+                        "type": "gif" if is_g else "photo",
                         "file_path": valid,
                         "file_paths": [valid],
                         "dir_path": temp_dir,
@@ -4831,6 +5593,7 @@ class MediaDownloader:
             or is_terabox_url(url)
             or is_diskwala_url(url)
             or is_github_url(url)
+            or is_getcomics_url(url)
             or any(host == d or host.endswith("." + d) for d in ("youtube.com", "youtu.be", "v.redd.it", "vimeo.com", "dailymotion.com"))
         ):
             return None
@@ -5815,9 +6578,25 @@ class MediaDownloader:
         uploader = (info or {}).get("uploader") or (info or {}).get("channel", "Unknown")
         thumbnail = (info or {}).get("thumbnail")
 
-        # Generate a video thumbnail for fast Telegram player preview
+        # Detect animated GIFs from any source (Tenor, Giphy, RedGIFs, Imgur gifv, Reddit/Twitter GIFs, .gif files)
+        info_ext_key = str((info or {}).get("extractor_key") or "").lower()
+        info_ext = str((info or {}).get("ext") or "").lower()
+        is_ytdlp_gif = (
+            is_animated_gif_file(target_file)
+            or info_ext == "gif"
+            or is_gif_host_url(url)
+            or "tweet_video" in url.lower()
+            or info_ext_key in ("tenor", "giphy", "gfycat", "redgifs")
+        )
+        if is_ytdlp_gif and target_file.exists() and not is_split:
+            target_file = self._ensure_telegram_gif_file(target_file, temp_dir)
+            out_files = [target_file]
+            filesize_mb = target_file.stat().st_size / (1024 * 1024)
+            media_type = "gif"
+
+        # Generate a video/gif thumbnail for fast Telegram player preview
         thumb_file = None
-        if media_type == "video" and target_file.exists():
+        if media_type in ("video", "gif") and target_file.exists() and target_file.suffix.lower() != ".gif":
             thumb_file = self._extract_video_thumbnail(target_file, temp_dir)
 
         width = (info or {}).get("width")
@@ -7156,6 +7935,10 @@ class MediaDownloader:
             if is_soundcloud_url(url):
                 return await asyncio.to_thread(self._download_soundcloud, url, temp_dir, progress_callback)
 
+            # 0.4. Specialized GetComics Downloader (direct .cbr/.cbz/.zip/.pdf & multi-volume picker)
+            if is_getcomics_url(url):
+                return await asyncio.to_thread(self._download_getcomics, url, temp_dir, progress_callback)
+
             # 0.5. Specialized GitHub Downloader (repositories as zip, releases, and raw assets)
             if is_github_url(url):
                 return await asyncio.to_thread(self._download_github, url, temp_dir, progress_callback)
@@ -7532,6 +8315,33 @@ class MediaDownloader:
             "duration": duration,
             "filesize_mb": filesize_mb,
         }
+
+    async def download_getcomics_item(
+        self,
+        candidate_urls: List[str],
+        title: str,
+        referer: str = "https://getcomics.org/",
+        cover_url: Optional[str] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Download a specific selected volume/part from a GetComics multi-volume page."""
+        temp_dir = Path(tempfile.mkdtemp(dir=str(self.download_dir)))
+        try:
+            res = await asyncio.to_thread(
+                self._stream_getcomics_file,
+                candidate_urls,
+                temp_dir,
+                title,
+                referer,
+                cover_url,
+                progress_callback,
+            )
+            if res:
+                return res
+            raise DownloaderError("دانلود این فایل از سرورهای GetComics ناموفق بود. لطفاً از لینک مستقیم استفاده کنید.")
+        except Exception:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
 
     @staticmethod
     def cleanup(dir_path: Path) -> None:

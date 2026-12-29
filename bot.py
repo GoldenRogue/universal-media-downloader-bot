@@ -16,6 +16,7 @@ from telegram import (
     InputMediaPhoto,
     InputMediaVideo,
     InputMediaAudio,
+    InputMediaAnimation,
     ReplyParameters,
     LinkPreviewOptions,
     InlineKeyboardButton,
@@ -47,6 +48,7 @@ try:
     from telethon.tl.types import (
         DocumentAttributeVideo,
         DocumentAttributeAudio,
+        DocumentAttributeAnimated,
         InputPeerUser,
         InputPeerChat,
         InputPeerChannel,
@@ -58,6 +60,7 @@ except ImportError:
     MemorySession = None
     DocumentAttributeVideo = None
     DocumentAttributeAudio = None
+    DocumentAttributeAnimated = None
     InputPeerUser = None
     InputPeerChat = None
     InputPeerChannel = None
@@ -81,6 +84,8 @@ from downloader import (
     parse_profile_input,
     is_profile_url,
     is_twitter_url,
+    is_telegram_url,
+    is_getcomics_url,
     is_spotify_url,
     resolve_spotify_url,
     is_spotify_collection_url,
@@ -123,6 +128,7 @@ CACHE_CHAT_ID = os.getenv("CACHE_CHAT_ID", "").strip()
 # Active sessions for quick actions, playlists, inline mode, and admin custom setting input
 url_sessions: Dict[str, Dict[str, Any]] = {}
 playlist_sessions: Dict[str, Dict[str, Any]] = {}
+getcomics_sessions: Dict[str, Dict[str, Any]] = {}
 inline_sessions: Dict[str, Dict[str, Any]] = {}
 inline_inflight: set = set()
 admin_pending_input: Dict[int, str] = {}
@@ -450,7 +456,7 @@ def get_download_semaphore() -> asyncio.Semaphore:
 def cleanup_expired_sessions() -> None:
     """Purge expired URL, playlist, and inline sessions to keep RAM low."""
     now = time.time()
-    for store, ttl in ((url_sessions, 1800), (playlist_sessions, 1800), (inline_sessions, 3600)):
+    for store, ttl in ((url_sessions, 1800), (playlist_sessions, 1800), (getcomics_sessions, 1800), (inline_sessions, 3600)):
         expired = [sid for sid, data in store.items() if now - data.get("time", 0) > ttl]
         for sid in expired:
             store.pop(sid, None)
@@ -472,7 +478,7 @@ def cleanup_expired_sessions() -> None:
 
 
 # Platforms that proceed directly without Yes/No confirmation
-DIRECT_PLATFORMS = {"Instagram", "TikTok", "YouTube", "Pinterest", "Reddit", "Spotify", "SoundCloud", "X (Twitter)"}
+DIRECT_PLATFORMS = {"Instagram", "TikTok", "YouTube", "Pinterest", "Reddit", "Spotify", "SoundCloud", "X (Twitter)", "GetComics"}
 
 # Auto-cancel timeout (seconds) when reaching/resolving a YouTube link
 YOUTUBE_LINK_TIMEOUT = int(os.getenv("YOUTUBE_LINK_TIMEOUT", "100"))
@@ -1201,8 +1207,8 @@ async def mtproto_upload_file(
 
     entity = await resolve_mtproto_entity(client, chat_id, chat_username=chat_username)
 
-    # Probe video metadata if dimensions or duration are missing
-    if media_kind == "video" and (not width or not height or not duration):
+    # Probe video/gif metadata if dimensions or duration are missing
+    if media_kind in ("video", "gif") and (not width or not height or not duration):
         p_w, p_h, p_dur = await asyncio.to_thread(downloader.probe_video_metadata, Path(file_path))
         width = width or p_w or 1280
         height = height or p_h or 720
@@ -1212,7 +1218,19 @@ async def mtproto_upload_file(
     force_document = False
     supports_streaming = False
 
-    if media_kind == "video":
+    if media_kind == "gif":
+        supports_streaming = True
+        if DocumentAttributeAnimated is not None:
+            attributes.append(DocumentAttributeAnimated())
+        attributes.append(
+            DocumentAttributeVideo(
+                duration=int(duration or 0),
+                w=int(width or 640),
+                h=int(height or 360),
+                supports_streaming=True,
+            )
+        )
+    elif media_kind == "video":
         supports_streaming = True
         attributes.append(
             DocumentAttributeVideo(
@@ -1484,6 +1502,75 @@ async def execute_download(
                                 raise
                     analytics.track_download(chat_id, platform, "profile")
 
+                # 0.5. Native GIF / Animation delivery (Reddit GIFs, Tenor, Giphy, RedGIFs, direct .gif)
+                elif media_type == "gif":
+                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+                    file_path = Path(result["file_path"])
+                    thumb_file = result.get("thumb_file")
+                    g_width = result.get("width")
+                    g_height = result.get("height")
+                    caption = (
+                        f"{format_media_caption_title(title, '🎞️')}\n\n"
+                        f"▫️ <b>پلتفرم:</b> {html.escape(platform)}\n"
+                        f"▫️ <b>فرمت:</b> GIF\n"
+                        f"▫️ <b>حجم:</b> {filesize_mb:.1f} MB"
+                    )
+                    thumb_handle = open(thumb_file, "rb") if (thumb_file and Path(thumb_file).exists()) else None
+                    try:
+                        gif_sent_mtproto = False
+                        if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and filesize_mb > MTPROTO_THRESHOLD_MB:
+                            gif_sent_mtproto = await mtproto_upload_file(
+                                chat_id=chat_id,
+                                file_path=file_path,
+                                caption=caption,
+                                media_kind="gif",
+                                thumb_path=Path(thumb_file) if thumb_file else None,
+                                duration=int(duration or 0),
+                                width=g_width,
+                                height=g_height,
+                                title=title,
+                                status_msg=status_msg,
+                                chat_username=chat_username,
+                            )
+                        if not gif_sent_mtproto:
+                            with open(file_path, "rb") as f:
+                                try:
+                                    await context.bot.send_animation(
+                                        chat_id=chat_id,
+                                        animation=f,
+                                        thumbnail=thumb_handle,
+                                        duration=int(duration) if duration else None,
+                                        width=g_width,
+                                        height=g_height,
+                                        caption=caption,
+                                        parse_mode=ParseMode.HTML,
+                                        read_timeout=300,
+                                        write_timeout=300,
+                                    )
+                                except Exception as e:
+                                    if "parse entities" in str(e).lower():
+                                        f.seek(0)
+                                        if thumb_handle and hasattr(thumb_handle, "seek"):
+                                            thumb_handle.seek(0)
+                                        plain_caption = f"🎞️ {title[:100]}\n\n▫️ پلتفرم: {platform}\n▫️ حجم: {filesize_mb:.1f} MB"
+                                        await context.bot.send_animation(
+                                            chat_id=chat_id,
+                                            animation=f,
+                                            thumbnail=thumb_handle,
+                                            duration=int(duration) if duration else None,
+                                            width=g_width,
+                                            height=g_height,
+                                            caption=plain_caption,
+                                            read_timeout=300,
+                                            write_timeout=300,
+                                        )
+                                    else:
+                                        raise
+                    finally:
+                        if thumb_handle:
+                            thumb_handle.close()
+                    analytics.track_download(chat_id, platform, "gif")
+
                 # 1. Single Photo delivery
                 elif media_type == "photo":
                     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
@@ -1655,58 +1742,147 @@ async def execute_download(
                         for fh in open_files:
                             fh.close()
 
-                # 3. Document / ZIP Archive delivery
+                # 3. Document / Comic / ZIP Archive delivery
                 elif media_type == "document":
                     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
                     file_path = result["file_path"]
+                    doc_icon = "📚" if platform == "GetComics" else "📦"
                     caption = (
-                        f"{format_media_caption_title(title, '📦')}\n\n"
+                        f"{format_media_caption_title(title, doc_icon)}\n\n"
                         f"▫️ <b>پلتفرم:</b> {html.escape(platform)}\n"
                         f"▫️ <b>حجم:</b> {filesize_mb:.1f} MB"
                     )
                     file_ext = Path(file_path).suffix.lower()
                     is_media_file = file_ext in VIDEO_EXTS or file_ext in (".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac")
                     doc_keyboard = get_media_post_keyboard(vid_session_id if (is_video_link or is_media_file) else None)
+                    doc_thumb = result.get("thumb_file")
+                    doc_thumb_fh = open(doc_thumb, "rb") if (doc_thumb and Path(doc_thumb).exists()) else None
 
-                    doc_sent_mtproto = False
-                    if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and filesize_mb > MTPROTO_THRESHOLD_MB:
-                        doc_sent_mtproto = await mtproto_upload_file(
-                            chat_id=chat_id,
-                            file_path=Path(file_path),
-                            caption=caption,
-                            media_kind="document",
-                            title=title,
-                            vid_session_id=vid_session_id if (is_video_link or is_media_file) else None,
-                            status_msg=status_msg,
-                            chat_username=chat_username,
-                        )
-                    if not doc_sent_mtproto:
-                      with open(file_path, "rb") as f:
-                        try:
-                            await context.bot.send_document(
+                    try:
+                        doc_sent_mtproto = False
+                        if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and filesize_mb > MTPROTO_THRESHOLD_MB:
+                            doc_sent_mtproto = await mtproto_upload_file(
                                 chat_id=chat_id,
-                                document=f,
+                                file_path=Path(file_path),
                                 caption=caption,
-                                parse_mode=ParseMode.HTML,
-                                reply_markup=doc_keyboard,
-                                read_timeout=600,
-                                write_timeout=600,
+                                media_kind="document",
+                                thumb_path=Path(doc_thumb) if doc_thumb else None,
+                                title=title,
+                                vid_session_id=vid_session_id if (is_video_link or is_media_file) else None,
+                                status_msg=status_msg,
+                                chat_username=chat_username,
                             )
-                        except Exception as e:
-                            if "parse entities" in str(e).lower():
-                                f.seek(0)
-                                plain_caption = f"📦 {title[:100]}\n\n▫️ پلتفرم: {platform}\n▫️ حجم: {filesize_mb:.1f} MB"
-                                await context.bot.send_document(
-                                    chat_id=chat_id,
-                                    document=f,
-                                    caption=plain_caption,
-                                    reply_markup=doc_keyboard,
-                                    read_timeout=600,
-                                    write_timeout=600,
-                                )
-                            else:
-                                raise
+                        if not doc_sent_mtproto:
+                            with open(file_path, "rb") as f:
+                                try:
+                                    await context.bot.send_document(
+                                        chat_id=chat_id,
+                                        document=f,
+                                        thumbnail=doc_thumb_fh,
+                                        caption=caption,
+                                        parse_mode=ParseMode.HTML,
+                                        reply_markup=doc_keyboard,
+                                        read_timeout=600,
+                                        write_timeout=600,
+                                    )
+                                except Exception as e:
+                                    if "parse entities" in str(e).lower():
+                                        f.seek(0)
+                                        if doc_thumb_fh and hasattr(doc_thumb_fh, "seek"):
+                                            doc_thumb_fh.seek(0)
+                                        plain_caption = f"{doc_icon} {title[:100]}\n\n▫️ پلتفرم: {platform}\n▫️ حجم: {filesize_mb:.1f} MB"
+                                        await context.bot.send_document(
+                                            chat_id=chat_id,
+                                            document=f,
+                                            thumbnail=doc_thumb_fh,
+                                            caption=plain_caption,
+                                            reply_markup=doc_keyboard,
+                                            read_timeout=600,
+                                            write_timeout=600,
+                                        )
+                                    else:
+                                        raise
+                    finally:
+                        if doc_thumb_fh:
+                            doc_thumb_fh.close()
                     analytics.track_download(chat_id, platform, "document")
+
+                # 3.5. GetComics Multi-Volume / Multi-Part Interactive Picker
+                elif media_type == "getcomics_picker":
+                    gc_id = uuid.uuid4().hex[:8]
+                    getcomics_sessions[gc_id] = {
+                        "title": title,
+                        "meta_summary": result.get("meta_summary", ""),
+                        "source_url": result.get("source_url") or target_url,
+                        "cover_url": result.get("cover_url"),
+                        "items": result.get("items") or [],
+                        "owner_id": owner_id or chat_id,
+                        "chat_id": chat_id,
+                        "time": time.time(),
+                    }
+                    cleanup_expired_sessions()
+                    gc_text, gc_kb = build_getcomics_picker_page(gc_id, page=0)
+                    cov_p = result.get("file_path")
+                    if cov_p and Path(cov_p).exists():
+                        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                        with open(cov_p, "rb") as cf:
+                            await context.bot.send_photo(
+                                chat_id=chat_id,
+                                photo=cf,
+                                caption=gc_text[:1020],
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=gc_kb,
+                                read_timeout=120,
+                                write_timeout=120,
+                            )
+                    else:
+                        await context.bot.send_message(
+                            chat_id=chat_id,
+                            text=gc_text[:4090],
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=gc_kb,
+                            disable_web_page_preview=True,
+                        )
+                    analytics.track_download(chat_id, "GetComics", "document")
+
+                # 3.6. GetComics Direct Links Fallback (when file exceeds upload cap or external-only servers)
+                elif media_type == "getcomics_links":
+                    meta_sum = result.get("meta_summary", "")
+                    ext_links = result.get("external_links") or []
+                    src_u = result.get("source_url") or target_url
+                    gc_cap = f"📚 <b>{html.escape(title[:160])}</b>"
+                    if meta_sum:
+                        gc_cap += f"\n{html.escape(meta_sum)}"
+                    gc_cap += "\n\n👇 لینک‌های دانلود مستقیم:"
+                    l_rows = []
+                    for l_itm in ext_links[:8]:
+                        l_u = l_itm.get("url") or ""
+                        if l_u.startswith("http"):
+                            l_rows.append([InlineKeyboardButton(f"⬇️ {(l_itm.get('label') or 'Download')[:42]}", url=l_u)])
+                    if src_u and src_u.startswith("http"):
+                        l_rows.append([InlineKeyboardButton("🌐 صفحه GetComics", url=src_u)])
+                    l_kb = InlineKeyboardMarkup(l_rows) if l_rows else None
+                    cov_p = result.get("file_path")
+                    if cov_p and Path(cov_p).exists():
+                        with open(cov_p, "rb") as cf:
+                            await context.bot.send_photo(
+                                chat_id=chat_id,
+                                photo=cf,
+                                caption=gc_cap[:1020],
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=l_kb,
+                                read_timeout=120,
+                                write_timeout=120,
+                            )
+                    else:
+                        await context.bot.send_message(
+                            chat_id=chat_id,
+                            text=gc_cap[:4090],
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=l_kb,
+                            disable_web_page_preview=True,
+                        )
+                    analytics.track_download(chat_id, "GetComics", "document")
 
                 # 4. Article / Webpage preview card
                 elif media_type == "article":
@@ -1843,12 +2019,75 @@ async def execute_download(
                                     return m_obj.message_id
                                 raise
 
-                        # B. Single Media item (photo, video, or gif)
+                        # B. Single Media item (photo, gif animation, or video)
                         if len(media_items) == 1:
                             itm = media_items[0]
                             fp = Path(itm["file"])
                             itype = itm.get("type", "photo")
-                            if itype in ("video", "gif"):
+                            if itype == "gif":
+                                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+                                thumb_p = itm.get("thumb_file")
+                                thumb_fh = open(thumb_p, "rb") if (thumb_p and Path(thumb_p).exists()) else None
+                                v_mb = fp.stat().st_size / (1024 * 1024)
+                                try:
+                                    if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and v_mb > MTPROTO_THRESHOLD_MB:
+                                        ok_mt = await mtproto_upload_file(
+                                            chat_id=chat_id,
+                                            file_path=fp,
+                                            caption=strip_tg_emojis(safe_cap),
+                                            media_kind="gif",
+                                            thumb_path=Path(thumb_p) if thumb_p else None,
+                                            duration=int(itm.get("duration") or 0),
+                                            width=itm.get("width"),
+                                            height=itm.get("height"),
+                                            title=author_name,
+                                            status_msg=status_msg,
+                                            chat_username=chat_username,
+                                        )
+                                        if ok_mt:
+                                            return None
+                                    with open(fp, "rb") as gf:
+                                        try:
+                                            sm = await context.bot.send_animation(
+                                                chat_id=chat_id,
+                                                animation=gf,
+                                                thumbnail=thumb_fh,
+                                                duration=int(itm.get("duration") or 0) or None,
+                                                width=itm.get("width"),
+                                                height=itm.get("height"),
+                                                caption=safe_cap,
+                                                parse_mode=ParseMode.HTML,
+                                                show_caption_above_media=caption_above,
+                                                reply_markup=kb,
+                                                reply_parameters=r_param,
+                                                read_timeout=600,
+                                                write_timeout=600,
+                                            )
+                                            return sm.message_id
+                                        except Exception as e:
+                                            if "custom_emoji" in str(e).lower() or "parse" in str(e).lower():
+                                                gf.seek(0)
+                                                if thumb_fh:
+                                                    thumb_fh.seek(0)
+                                                sm = await context.bot.send_animation(
+                                                    chat_id=chat_id,
+                                                    animation=gf,
+                                                    thumbnail=thumb_fh,
+                                                    duration=int(itm.get("duration") or 0) or None,
+                                                    caption=strip_tg_emojis(safe_cap),
+                                                    parse_mode=ParseMode.HTML,
+                                                    show_caption_above_media=caption_above,
+                                                    reply_markup=kb,
+                                                    reply_parameters=r_param,
+                                                    read_timeout=600,
+                                                    write_timeout=600,
+                                                )
+                                                return sm.message_id
+                                            raise
+                                finally:
+                                    if thumb_fh:
+                                        thumb_fh.close()
+                            elif itype == "video":
                                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
                                 split_parts = itm.get("split_parts")
                                 if split_parts and len(split_parts) > 1:
@@ -2024,8 +2263,8 @@ async def execute_download(
                         return first_sent_id
 
                     # --- Dispatch Twitter Layout ---
-                    has_any_vid = any(m.get("type") in ("video", "gif") for m in main_media) or any(
-                        m.get("type") in ("video", "gif") for m in ((quote_info or {}).get("media") or [])
+                    has_any_vid = any(m.get("type") == "video" for m in main_media) or any(
+                        m.get("type") == "video" for m in ((quote_info or {}).get("media") or [])
                     )
                     tw_kb = _build_tw_keyboard(has_any_vid)
 
@@ -2886,6 +3125,59 @@ async def execute_download(
 # Smart Playlist / Album Pagination (Spotify & YouTube)
 # ====================================================================
 
+GETCOMICS_PAGE_SIZE = 8
+
+
+def build_getcomics_picker_page(gc_id: str, page: int = 0) -> tuple:
+    """Render a paginated Persian volume/part picker for multi-volume GetComics pages."""
+    sess = getcomics_sessions.get(gc_id)
+    if not sess:
+        return ("⚠️ <i>مهلت این لیست تمام شده است. لطفاً لینک GetComics را دوباره بفرستید.</i>", None)
+
+    items = sess.get("items") or []
+    total = len(items)
+    total_pages = max(1, (total + GETCOMICS_PAGE_SIZE - 1) // GETCOMICS_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * GETCOMICS_PAGE_SIZE
+    end = min(total, start + GETCOMICS_PAGE_SIZE)
+
+    title = sess.get("title", "GetComics")
+    meta_summary = sess.get("meta_summary", "")
+    src_u = sess.get("source_url", "")
+
+    text = f"📚 <b>{html.escape(title[:140])}</b>\n"
+    if meta_summary:
+        text += f"▫️ {html.escape(meta_summary)}\n"
+    text += (
+        f"▫️ <b>تعداد فایل‌ها:</b> <code>{total}</code> | <b>صفحه:</b> <code>{page + 1}/{total_pages}</code>\n\n"
+        f"👇 روی هر جلد یا پارت بزنید تا مستقیم دانلود شود:"
+    )
+
+    rows = []
+    for idx in range(start, end):
+        itm = items[idx]
+        lbl = (itm.get("label") or f"پارت {idx + 1}").strip()
+        if len(lbl) > 46:
+            lbl = lbl[:43].rstrip() + "..."
+        rows.append([InlineKeyboardButton(f"📥 {lbl}", callback_data=f"gc:dl:{gc_id}:{idx}")])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"gc:pg:{gc_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"gc:noop:{gc_id}"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"gc:pg:{gc_id}:{page + 1}"))
+        rows.append(nav)
+
+    footer = []
+    if src_u and src_u.startswith("http"):
+        footer.append(InlineKeyboardButton("🌐 صفحه GetComics", url=src_u))
+    footer.append(InlineKeyboardButton("❌ بستن", callback_data=f"gc:close:{gc_id}"))
+    rows.append(footer)
+    return text, InlineKeyboardMarkup(rows)
+
+
 PLAYLIST_PAGE_SIZE = 8
 
 
@@ -3564,6 +3856,16 @@ async def fulfill_inline_download(
                         read_timeout=300,
                         write_timeout=300,
                     )
+                elif media_type == "gif":
+                    staged_msg = await context.bot.send_animation(
+                        chat_id=staging_chat_id,
+                        animation=fh,
+                        thumbnail=thumb_fh,
+                        duration=duration or None,
+                        disable_notification=True,
+                        read_timeout=300,
+                        write_timeout=300,
+                    )
                 elif media_type == "photo":
                     staged_msg = await context.bot.send_photo(
                         chat_id=staging_chat_id,
@@ -3622,6 +3924,14 @@ async def fulfill_inline_download(
             await context.bot.edit_message_media(
                 inline_message_id=inline_message_id,
                 media=InputMediaAudio(media=fid, caption=cap, parse_mode=ParseMode.HTML, title=title, performer=uploader, duration=duration or None),
+            )
+        elif media_type == "gif" and staged_msg and staged_msg.animation:
+            fid = staged_msg.animation.file_id
+            analytics.save_media_cache(f"gif:{t_url}", "gif", fid, title=title, performer=platform, duration=duration, platform=platform)
+            cap = f"{format_media_caption_title(title, '🎞️')}\n\n▫️ <b>پلتفرم:</b> {html.escape(platform)}"
+            await context.bot.edit_message_media(
+                inline_message_id=inline_message_id,
+                media=InputMediaAnimation(media=fid, caption=cap, parse_mode=ParseMode.HTML),
             )
         elif media_type == "photo" and staged_msg and staged_msg.photo:
             fid = staged_msg.photo[-1].file_id
@@ -3711,7 +4021,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
             return
 
-    urls = find_urls(text)
+    urls = [u for u in find_urls(text) if not is_telegram_url(u)]
     if not urls:
         return
 
@@ -3863,12 +4173,16 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         status_text = f"👤 <b>در حال دریافت عکس پروفایل از {html.escape(platform)}...</b>"
     elif is_video_link:
         status_text = f"🎬 <b>در حال دریافت ویدیو از {html.escape(platform)}...</b>"
+    elif link_type == "gif":
+        status_text = f"🎞️ <b>در حال دریافت GIF از {html.escape(platform)}...</b>"
     elif link_type == "image":
         status_text = f"⚡ <b>در حال دریافت تصویر از {html.escape(platform)}...</b>"
     elif platform == "Spotify":
         status_text = "🎵 <b>در حال خواندن اطلاعات آهنگ از Spotify و دریافت از YouTube Music...</b>"
     elif platform == "SoundCloud" or link_type == "audio":
         status_text = f"🎵 <b>در حال دریافت آهنگ از {html.escape(platform)}...</b>"
+    elif platform == "GetComics":
+        status_text = "📚 <b>در حال دریافت اطلاعات و لینک کمیک از GetComics...</b>"
     elif link_type == "document":
         status_text = f"📦 <b>در حال دانلود فایل از {html.escape(platform)}...</b>"
     elif link_type == "article":
@@ -4009,6 +4323,140 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 await query.edit_message_text(g_text, reply_markup=g_kb, parse_mode=ParseMode.HTML)
             except Exception:
                 await query.answer("خطا در تغییر وضعیت گروه.", show_alert=True)
+            return
+        return
+
+    # GetComics multi-volume / multi-part picker callbacks (gc:*)
+    if data.startswith("gc:"):
+        parts = data.split(":")
+        sub = parts[1] if len(parts) > 1 else ""
+        gc_id = parts[2] if len(parts) > 2 else ""
+        if sub == "noop":
+            await query.answer()
+            return
+        gc_sess = getcomics_sessions.get(gc_id)
+        if not gc_sess:
+            await query.answer("⚠️ مهلت این لیست تمام شده است.", show_alert=True)
+            return
+        owner_id = gc_sess.get("owner_id")
+        if owner_id and user_id != owner_id and not is_bot_admin(user):
+            await query.answer("⛔ فقط فرستنده لینک یا ادمین می‌تواند از این لیست انتخاب کند.", show_alert=True)
+            return
+        if sub == "close":
+            getcomics_sessions.pop(gc_id, None)
+            await query.answer("بسته شد.")
+            try:
+                if query.message and query.message.photo:
+                    await query.edit_message_caption("📚 <i>لیست GetComics بسته شد.</i>", parse_mode=ParseMode.HTML)
+                else:
+                    await query.edit_message_text("📚 <i>لیست GetComics بسته شد.</i>", parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        if sub == "pg" and len(parts) >= 4 and parts[3].isdigit():
+            pg = int(parts[3])
+            await query.answer()
+            gc_text, gc_kb = build_getcomics_picker_page(gc_id, page=pg)
+            try:
+                if query.message and query.message.photo:
+                    await query.edit_message_caption(gc_text[:1020], reply_markup=gc_kb, parse_mode=ParseMode.HTML)
+                else:
+                    await query.edit_message_text(gc_text[:4090], reply_markup=gc_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            return
+        if sub == "dl" and len(parts) >= 4 and parts[3].isdigit():
+            idx = int(parts[3])
+            items = gc_sess.get("items") or []
+            if idx < 0 or idx >= len(items):
+                await query.answer("آیتم یافت نشد.", show_alert=True)
+                return
+            if not await check_user_download_quota(update, context):
+                return
+            itm = items[idx]
+            itm_label = itm.get("label") or f"Part {idx + 1}"
+            full_title = f"{gc_sess.get('title', 'GetComics')} - {itm_label}"
+            cands = [itm["url"]] + list(itm.get("mirrors") or [])
+            await query.answer(f"⏳ {itm_label[:30]}")
+            st_msg = await query.message.reply_text(
+                f"📚 <b>در حال دانلود «{html.escape(itm_label[:60])}» از GetComics...</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            chat_id = update.effective_chat.id
+            chat_uname = getattr(update.effective_chat, "username", None) or getattr(user, "username", None)
+            dir_path = None
+            try:
+                loop = asyncio.get_running_loop()
+                tracker = ProgressTracker(st_msg, loop, "GetComics")
+                sem = get_download_semaphore()
+                async with sem:
+                    gc_res = await downloader.download_getcomics_item(
+                        candidate_urls=cands,
+                        title=full_title,
+                        referer=gc_sess.get("source_url") or "https://getcomics.org/",
+                        cover_url=gc_sess.get("cover_url"),
+                        progress_callback=tracker.on_progress,
+                    )
+                dir_path = gc_res.get("dir_path")
+                fp = Path(gc_res["file_path"])
+                mb = float(gc_res.get("filesize_mb") or 0)
+                cap = (
+                    f"{format_media_caption_title(full_title, '📚')}\n\n"
+                    f"▫️ <b>پلتفرم:</b> GetComics\n"
+                    f"▫️ <b>حجم:</b> {mb:.1f} MB"
+                )
+                t_file = gc_res.get("thumb_file")
+                t_fh = open(t_file, "rb") if (t_file and Path(t_file).exists()) else None
+                try:
+                    sent_mt = False
+                    if not config.LOCAL_BOT_API_URL and is_mtproto_enabled() and mb > MTPROTO_THRESHOLD_MB:
+                        sent_mt = await mtproto_upload_file(
+                            chat_id=chat_id,
+                            file_path=fp,
+                            caption=cap,
+                            media_kind="document",
+                            thumb_path=Path(t_file) if t_file else None,
+                            title=full_title,
+                            status_msg=st_msg,
+                            chat_username=chat_uname,
+                        )
+                    if not sent_mt:
+                        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+                        with open(fp, "rb") as df:
+                            await context.bot.send_document(
+                                chat_id=chat_id,
+                                document=df,
+                                thumbnail=t_fh,
+                                caption=cap,
+                                parse_mode=ParseMode.HTML,
+                                read_timeout=600,
+                                write_timeout=600,
+                            )
+                finally:
+                    if t_fh:
+                        t_fh.close()
+                analytics.track_download(chat_id, "GetComics", "document")
+                analytics.record_user_daily_usage(user_id or chat_id, mb)
+                if chat_id < 0:
+                    analytics.track_group_download(chat_id)
+                try:
+                    await st_msg.delete()
+                except Exception:
+                    pass
+            except Exception as gc_err:
+                fallback_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬇️ دانلود مستقیم از سرور", url=itm["url"])]])
+                try:
+                    await st_msg.edit_text(
+                        f"❌ <b>دانلود مستقیم این جلد ناموفق بود:</b>\n<code>{html.escape(str(gc_err)[:250])}</code>\n\n"
+                        f"می‌توانید از دکمه زیر مستقیم دانلود کنید:",
+                        reply_markup=fallback_kb,
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+            finally:
+                if dir_path:
+                    downloader.cleanup(dir_path)
             return
         return
 
